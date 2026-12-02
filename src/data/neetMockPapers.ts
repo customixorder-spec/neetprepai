@@ -14,14 +14,8 @@ function createQuestion(
   detailedSolution: string
 ): ExamQuestion {
   let cleanText = questionText.trim();
-  cleanText = cleanText.replace(/^\[[^\]]+\]\s*/, "");
-  if (cleanText.includes(":")) {
-    const after = cleanText.substring(cleanText.indexOf(":") + 1).trim();
-    if (after.length > 0) {
-      cleanText = after;
-    }
-  }
-  cleanText = cleanText.replace(/^(Question\s*\d+|Q\d+|Q\.\d+)\s*[:.-]?\s*/i, "").trim();
+  cleanText = cleanText.replace(/^\[[^\]]+\]\s*[:.-]?\s*/, "");
+  cleanText = cleanText.replace(/^(Question\s*\d+|Q\.?\s*\d+)\s*[:.-]?\s*/i, "").trim();
 
   const correctText = options[correctOptionIndex];
   

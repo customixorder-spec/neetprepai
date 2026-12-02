@@ -1,40 +1,109 @@
-import { 
-  doc, 
-  setDoc, 
-  getDoc, 
-  collection, 
-  getDocs, 
-  onSnapshot, 
-  query, 
+import {
+  doc,
+  setDoc,
+  getDoc,
+  collection,
+  getDocs,
+  onSnapshot,
+  query,
   serverTimestamp,
   deleteDoc,
-  where
+  where,
 } from 'firebase/firestore';
-import { getDb } from './firebase';
+import { getDb, getFirebaseAuth, isFirebaseConfigured } from './firebase';
 import { UserProfile, StudentRecord, MCQPracticeSet, UploadedPdfRecord, MockExamPaper } from '../types';
+
+export enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+export interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId?: string | null;
+    email?: string | null;
+    emailVerified?: boolean | null;
+    isAnonymous?: boolean | null;
+    tenantId?: string | null;
+    providerInfo?: {
+      providerId?: string | null;
+      email?: string | null;
+    }[];
+  };
+}
+
+export function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null): never {
+  const auth = getFirebaseAuth();
+  const errInfo: FirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: auth?.currentUser?.uid,
+      email: auth?.currentUser?.email,
+      emailVerified: auth?.currentUser?.emailVerified,
+      isAnonymous: auth?.currentUser?.isAnonymous,
+      tenantId: auth?.currentUser?.tenantId,
+      providerInfo:
+        auth?.currentUser?.providerData?.map((provider) => ({
+          providerId: provider.providerId,
+          email: provider.email,
+        })) || [],
+    },
+    operationType,
+    path,
+  };
+  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  throw new Error(JSON.stringify(errInfo));
+}
+
+function sanitizeId(raw: string): string {
+  return raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+}
+
+function stripUndefined<T extends Record<string, any>>(obj: T): T {
+  const cleaned: Record<string, any> = {};
+  Object.keys(obj).forEach((key) => {
+    if (obj[key] !== undefined) {
+      cleaned[key] = obj[key];
+    }
+  });
+  return cleaned as T;
+}
 
 /**
  * Saves a practice set under the specific user's Firestore collection.
  */
 export async function savePracticeSetToFirestore(userId: string, practiceSet: MCQPracticeSet): Promise<boolean> {
+  if (!isFirebaseConfigured) return false;
+  const db = getDb();
+  const auth = getFirebaseAuth();
+  if (!db || !auth?.currentUser) return false;
+
+  const safeUserId = sanitizeId(auth.currentUser.uid || userId);
+  const docKey = sanitizeId(practiceSet.id || `set-${Date.now()}`);
+  const userSetPath = `users/${safeUserId}/practiceSets/${docKey}`;
+  const globalSetPath = `practice_sets/${docKey}`;
+
+  const payload = stripUndefined({
+    ...practiceSet,
+    id: docKey,
+    userId: safeUserId,
+    userEmail: practiceSet.userEmail || auth.currentUser.email || '',
+    updatedAt: serverTimestamp(),
+  });
+
   try {
-    const db = getDb();
-    const docKey = practiceSet.id || `set-${Date.now()}`;
-    const userSetRef = doc(db, 'users', userId, 'practiceSets', docKey);
-    const globalSetRef = doc(db, 'practice_sets', docKey);
-
-    const payload = {
-      ...practiceSet,
-      userId,
-      updatedAt: serverTimestamp(),
-    };
-
-    await setDoc(userSetRef, payload, { merge: true });
-    await setDoc(globalSetRef, payload, { merge: true });
+    await setDoc(doc(db, 'users', safeUserId, 'practiceSets', docKey), payload, { merge: true });
+    await setDoc(doc(db, 'practice_sets', docKey), payload, { merge: true });
     return true;
   } catch (error) {
-    console.warn('Firestore save practice set note:', error);
-    return false;
+    handleFirestoreError(error, OperationType.WRITE, `${userSetPath} | ${globalSetPath}`);
   }
 }
 
@@ -45,11 +114,19 @@ export function subscribeToUserPracticeSets(
   userId: string,
   onUpdate: (sets: MCQPracticeSet[]) => void
 ): () => void {
-  try {
-    const db = getDb();
-    const setsCol = collection(db, 'users', userId, 'practiceSets');
+  if (!isFirebaseConfigured) return () => {};
+  const db = getDb();
+  const auth = getFirebaseAuth();
+  if (!db || !auth?.currentUser) return () => {};
 
-    const unsubscribe = onSnapshot(setsCol, (snapshot) => {
+  const safeUserId = sanitizeId(auth.currentUser.uid || userId);
+  const pathForOnSnapshot = `users/${safeUserId}/practiceSets`;
+  const setsCol = collection(db, 'users', safeUserId, 'practiceSets');
+  const q = query(setsCol, where('userId', '==', safeUserId));
+
+  const unsubscribe = onSnapshot(
+    q,
+    (snapshot) => {
       const sets: MCQPracticeSet[] = [];
       snapshot.forEach((docSnap) => {
         const data = docSnap.data();
@@ -62,51 +139,69 @@ export function subscribeToUserPracticeSets(
           questions: data.questions || [],
           score: data.score,
           completed: data.completed,
-          userId: data.userId || userId,
-          userEmail: data.userEmail
+          userId: data.userId || safeUserId,
+          userEmail: data.userEmail,
         });
       });
       onUpdate(sets);
-    }, (err) => {
-      console.warn('User practice sets listener note:', err);
-    });
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, pathForOnSnapshot);
+    }
+  );
 
-    return unsubscribe;
-  } catch (error) {
-    console.warn('Failed to subscribe to user practice sets:', error);
-    return () => {};
-  }
+  return unsubscribe;
 }
 
 /**
- * Saves an uploaded PDF record to Firestore for Owner inspection.
+ * Saves an uploaded PDF record to Firestore.
  */
 export async function saveUploadedPdfToFirestore(pdfData: UploadedPdfRecord): Promise<boolean> {
+  if (!isFirebaseConfigured) return false;
+  const db = getDb();
+  const auth = getFirebaseAuth();
+  if (!db || !auth?.currentUser) return false;
+
+  const docKey = sanitizeId(pdfData.id || `pdf-${Date.now()}`);
+  const pathForWrite = `uploaded_pdfs/${docKey}`;
+  const payload = stripUndefined({
+    ...pdfData,
+    id: docKey,
+    uploadedByUserId: sanitizeId(auth.currentUser.uid),
+    uploadedByEmail: auth.currentUser.email || pdfData.uploadedByEmail,
+    snippetPreview: (pdfData.snippetPreview || '').slice(0, 5000),
+    createdAt: serverTimestamp(),
+  });
+
   try {
-    const db = getDb();
-    const docRef = doc(db, 'uploaded_pdfs', pdfData.id);
-    await setDoc(docRef, {
-      ...pdfData,
-      createdAt: serverTimestamp(),
-    }, { merge: true });
+    await setDoc(doc(db, 'uploaded_pdfs', docKey), payload, { merge: true });
     return true;
   } catch (error) {
-    console.warn('Firestore save uploaded PDF note:', error);
-    return false;
+    handleFirestoreError(error, OperationType.WRITE, pathForWrite);
   }
 }
 
 /**
- * Subscribes to all uploaded PDFs across all students for the Owner ID dashboard.
+ * Subscribes to uploaded PDFs scoped by role (owner sees all, student sees own).
  */
 export function subscribeToUploadedPdfsFromFirestore(
+  userId: string,
+  isOwner: boolean,
   onUpdate: (pdfs: UploadedPdfRecord[]) => void
 ): () => void {
-  try {
-    const db = getDb();
-    const pdfsCol = collection(db, 'uploaded_pdfs');
+  if (!isFirebaseConfigured) return () => {};
+  const db = getDb();
+  const auth = getFirebaseAuth();
+  if (!db || !auth?.currentUser) return () => {};
 
-    const unsubscribe = onSnapshot(pdfsCol, (snapshot) => {
+  const safeUserId = sanitizeId(auth.currentUser.uid || userId);
+  const pathForOnSnapshot = 'uploaded_pdfs';
+  const pdfsCol = collection(db, pathForOnSnapshot);
+  const q = isOwner ? query(pdfsCol) : query(pdfsCol, where('uploadedByUserId', '==', safeUserId));
+
+  const unsubscribe = onSnapshot(
+    q,
+    (snapshot) => {
       const pdfs: UploadedPdfRecord[] = [];
       snapshot.forEach((docSnap) => {
         const data = docSnap.data();
@@ -114,213 +209,162 @@ export function subscribeToUploadedPdfsFromFirestore(
           id: docSnap.id,
           fileName: data.fileName || 'Document.pdf',
           fileSize: data.fileSize || '1.2 MB',
-          uploadedByUserId: data.uploadedByUserId || 'unknown',
+          uploadedByUserId: data.uploadedByUserId || safeUserId,
           uploadedByName: data.uploadedByName || 'Student',
-          uploadedByEmail: data.uploadedByEmail || 'student@neet.edu.in',
+          uploadedByEmail: data.uploadedByEmail || '',
           uploadedAt: data.uploadedAt || new Date().toLocaleString(),
           subject: data.subject || 'General',
           selectedChapters: data.selectedChapters || [],
           numQuestionsExtracted: data.numQuestionsExtracted || 0,
           snippetPreview: data.snippetPreview || '',
-          status: data.status || 'Extracted'
+          status: data.status || 'Extracted',
+          fullExamData: data.fullExamData,
         });
       });
-      // Sort newest first
       pdfs.sort((a, b) => new Date(b.uploadedAt).getTime() - new Date(a.uploadedAt).getTime());
       onUpdate(pdfs);
-    }, (err) => {
-      console.warn('Uploaded PDFs listener note:', err);
-    });
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, pathForOnSnapshot);
+    }
+  );
 
-    return unsubscribe;
-  } catch (error) {
-    console.warn('Failed to subscribe to uploaded PDFs:', error);
-    return () => {};
-  }
+  return unsubscribe;
 }
 
 /**
  * Deletes an uploaded PDF record from Firestore.
  */
 export async function deleteUploadedPdfFromFirestore(pdfId: string): Promise<boolean> {
+  if (!isFirebaseConfigured) return false;
+  const db = getDb();
+  const auth = getFirebaseAuth();
+  if (!db || !auth?.currentUser) return false;
+
+  const docKey = sanitizeId(pdfId);
+  const pathForDelete = `uploaded_pdfs/${docKey}`;
   try {
-    const db = getDb();
-    await deleteDoc(doc(db, 'uploaded_pdfs', pdfId));
+    await deleteDoc(doc(db, 'uploaded_pdfs', docKey));
     return true;
   } catch (error) {
-    console.warn('Error deleting uploaded PDF:', error);
-    return false;
+    handleFirestoreError(error, OperationType.DELETE, pathForDelete);
   }
 }
 
 /**
- * Saves or updates a user profile in Firestore under the 'users' collection.
- * Uses email (lowercased) as document key for reliable lookup.
+ * Saves or updates a user profile in Firestore under the 'users' collection (keyed by UID).
  */
 export async function saveUserProfileToFirestore(profile: UserProfile): Promise<boolean> {
-  try {
-    const db = getDb();
-    const docKey = profile.email.toLowerCase().replace(/[^a-z0-9@._-]/g, '_');
-    const userRef = doc(db, 'users', docKey);
-    
-    await setDoc(userRef, {
-      ...profile,
-      updatedAt: serverTimestamp(),
-    }, { merge: true });
+  if (!isFirebaseConfigured) return false;
+  const db = getDb();
+  const auth = getFirebaseAuth();
+  if (!db || !auth?.currentUser) return false;
 
-    // Also update/sync to 'students' collection if student role
+  const safeUid = sanitizeId(auth.currentUser.uid || profile.id);
+  const userPath = `users/${safeUid}`;
+  const studentPath = `students/${safeUid}`;
+
+  const userPayload = stripUndefined({
+    id: safeUid,
+    name: (profile.name || 'NEET Aspirant').slice(0, 200),
+    email: auth.currentUser.email || profile.email.toLowerCase(),
+    role: profile.role,
+    avatar: (profile.avatar || '').slice(0, 1000),
+    enrolledSubjects: (profile.enrolledSubjects || ['NEET Physics', 'NEET Chemistry', 'NEET Botany', 'NEET Zoology']).slice(0, 20),
+    targetExams: (profile.targetExams || []).slice(0, 20),
+    studyStreak: profile.studyStreak ?? 0,
+    overallAccuracy: profile.overallAccuracy ?? 0,
+    totalQuestionsSolved: profile.totalQuestionsSolved ?? 0,
+    studyHoursThisWeek: profile.studyHoursThisWeek ?? 0,
+    studyTimeTodaySeconds: profile.studyTimeTodaySeconds ?? 0,
+    lastStreakDate: profile.lastStreakDate ?? null,
+    updatedAt: serverTimestamp(),
+  });
+
+  try {
+    await setDoc(doc(db, 'users', safeUid), userPayload, { merge: true });
+
     if (profile.role === 'student') {
-      const studentRef = doc(db, 'students', docKey);
-      const studentData: StudentRecord = {
-        id: profile.id,
-        name: profile.name,
-        email: profile.email,
-        role: profile.role,
-        enrolledSubjects: profile.enrolledSubjects || ['NEET Physics', 'NEET Chemistry', 'NEET Botany', 'NEET Zoology'],
+      const studentPayload = stripUndefined({
+        id: safeUid,
+        name: userPayload.name,
+        email: userPayload.email,
+        role: 'student',
+        enrolledSubjects: userPayload.enrolledSubjects,
         status: 'Active',
         accuracyRate: profile.overallAccuracy ?? 0,
         testsCompleted: profile.totalQuestionsSolved || 0,
         joinDate: 'Recent',
         lastActive: 'Just Now',
-      };
-      await setDoc(studentRef, {
-        ...studentData,
         updatedAt: serverTimestamp(),
-      }, { merge: true });
+      });
+      await setDoc(doc(db, 'students', safeUid), studentPayload, { merge: true });
     }
 
     return true;
   } catch (error) {
-    console.warn('Firestore sync note:', error);
-    return false;
+    handleFirestoreError(error, OperationType.WRITE, `${userPath} | ${studentPath}`);
   }
 }
 
 /**
- * Fetches a user profile from Firestore by email.
- * Multi-layer lookup ensures accounts present in 'users' or 'students' are always matched.
+ * Fetches a user profile from Firestore by UID or email.
  */
-export async function fetchUserProfileFromFirestore(email: string): Promise<UserProfile | null> {
+export async function fetchUserProfileFromFirestore(email: string, uid?: string): Promise<UserProfile | null> {
+  if (!isFirebaseConfigured) return null;
+  const db = getDb();
+  const auth = getFirebaseAuth();
+  if (!db || !auth?.currentUser) return null;
+
+  const cleanEmail = email.trim().toLowerCase();
+  const targetUid = sanitizeId(uid || auth.currentUser.uid);
+
   try {
-    const db = getDb();
-    const cleanEmail = email.trim().toLowerCase();
-    if (!cleanEmail) return null;
-
-    const docKey = cleanEmail.replace(/[^a-z0-9@._-]/g, '_');
-
-    // 1. Try sanitized docKey in 'users'
-    let userRef = doc(db, 'users', docKey);
-    let snap = await getDoc(userRef);
-
-    // 2. Try raw email as doc ID in 'users'
-    if (!snap.exists()) {
-      userRef = doc(db, 'users', cleanEmail);
-      snap = await getDoc(userRef);
-    }
-
-    // 3. Query 'users' collection by email field
-    if (!snap.exists()) {
-      try {
-        const q = query(collection(db, 'users'), where('email', '==', cleanEmail));
-        const qSnap = await getDocs(q);
-        if (!qSnap.empty) {
-          snap = qSnap.docs[0];
-        }
-      } catch (e) {
-        // ignore query errors
-      }
-    }
-
-    // 4. Fallback: Check 'students' collection
-    if (!snap.exists()) {
-      let studentRef = doc(db, 'students', docKey);
-      snap = await getDoc(studentRef);
-      if (!snap.exists()) {
-        studentRef = doc(db, 'students', cleanEmail);
-        snap = await getDoc(studentRef);
-      }
-      if (!snap.exists()) {
-        try {
-          const qStud = query(collection(db, 'students'), where('email', '==', cleanEmail));
-          const qSnapStud = await getDocs(qStud);
-          if (!qSnapStud.empty) {
-            snap = qSnapStud.docs[0];
-          }
-        } catch (e) {
-          // ignore query errors
-        }
-      }
-    }
+    const snap = await getDoc(doc(db, 'users', targetUid));
 
     if (snap.exists()) {
       const data = snap.data();
-      const userRole = data.role || (cleanEmail === 'vaibhavvarshney.in@gmail.com' || cleanEmail.includes('admin') ? 'owner' : 'student');
+      const userRole = data.role || (cleanEmail === 'vaibhavvarshney.in@gmail.com' ? 'owner' : 'student');
       return {
-        id: data.id || snap.id || `usr-${Date.now()}`,
-        name: data.name || cleanEmail.split('@')[0].replace(/[._-]/g, ' ').replace(/\b\w/g, c => c.toUpperCase()) || 'NEET Aspirant',
+        id: data.id || snap.id,
+        name: data.name || cleanEmail.split('@')[0] || 'NEET Aspirant',
         email: data.email || cleanEmail,
         role: userRole,
         avatar: data.avatar || `https://api.dicebear.com/7.x/avataaars/svg?seed=${encodeURIComponent(cleanEmail)}`,
         enrolledSubjects: data.enrolledSubjects || ['NEET Physics', 'NEET Chemistry', 'NEET Botany', 'NEET Zoology'],
         targetExams: data.targetExams || [{ name: 'NEET UG Official Entrance Exam', date: 'May 03', daysLeft: 42 }],
         studyStreak: data.studyStreak || 0,
-        overallAccuracy: data.overallAccuracy ?? data.accuracyRate ?? 0,
-        totalQuestionsSolved: data.totalQuestionsSolved || data.testsCompleted || 0,
-        studyHoursThisWeek: data.studyHoursThisWeek || 5,
+        overallAccuracy: data.overallAccuracy ?? 0,
+        totalQuestionsSolved: data.totalQuestionsSolved || 0,
+        studyHoursThisWeek: data.studyHoursThisWeek || 0,
+        studyTimeTodaySeconds: data.studyTimeTodaySeconds || 0,
+        lastStreakDate: data.lastStreakDate || undefined,
       };
     }
     return null;
   } catch (error) {
-    console.warn('Unable to fetch user from Firestore:', error);
-    return null;
+    handleFirestoreError(error, OperationType.GET, `users/${targetUid}`);
   }
 }
 
 /**
- * Fetches all registered student records from Firestore.
- */
-export async function fetchAllStudentsFromFirestore(): Promise<StudentRecord[]> {
-  try {
-    const db = getDb();
-    const studentsCol = collection(db, 'students');
-    const snapshot = await getDocs(studentsCol);
-
-    const students: StudentRecord[] = [];
-    snapshot.forEach((docSnap) => {
-      const data = docSnap.data();
-      students.push({
-        id: data.id || docSnap.id,
-        name: data.name || 'Student',
-        email: data.email || '',
-        role: data.role || 'student',
-        enrolledSubjects: data.enrolledSubjects || ['NEET Physics', 'NEET Chemistry', 'NEET Botany', 'NEET Zoology'],
-        status: data.status || 'Active',
-        accuracyRate: data.accuracyRate ?? data.overallAccuracy ?? 0,
-        testsCompleted: data.testsCompleted ?? 0,
-        joinDate: data.joinDate || 'Recently Registered',
-        lastActive: data.lastActive || 'Online Now',
-      });
-    });
-
-    return students;
-  } catch (error) {
-    console.warn('Unable to fetch students list from Firestore:', error);
-    return [];
-  }
-}
-
-/**
- * Sets up a realtime snapshot listener for the 'students' collection in Firestore.
+ * Sets up a realtime snapshot listener for the 'students' collection (owner only).
  */
 export function subscribeToStudentsFromFirestore(
   onUpdate: (students: StudentRecord[]) => void
 ): () => void {
-  try {
-    const db = getDb();
-    const studentsCol = collection(db, 'students');
-    const q = query(studentsCol);
+  if (!isFirebaseConfigured) return () => {};
+  const db = getDb();
+  const auth = getFirebaseAuth();
+  if (!db || !auth?.currentUser) return () => {};
 
-    const unsubscribe = onSnapshot(q, (snapshot) => {
+  const pathForOnSnapshot = 'students';
+  const studentsCol = collection(db, pathForOnSnapshot);
+  const q = query(studentsCol);
+
+  const unsubscribe = onSnapshot(
+    q,
+    (snapshot) => {
       const students: StudentRecord[] = [];
       snapshot.forEach((docSnap) => {
         const data = docSnap.data();
@@ -331,91 +375,48 @@ export function subscribeToStudentsFromFirestore(
           role: data.role || 'student',
           enrolledSubjects: data.enrolledSubjects || ['NEET Physics', 'NEET Chemistry', 'NEET Botany', 'NEET Zoology'],
           status: data.status || 'Active',
-          accuracyRate: data.accuracyRate ?? data.overallAccuracy ?? 0,
+          accuracyRate: data.accuracyRate ?? 0,
           testsCompleted: data.testsCompleted ?? 0,
           joinDate: data.joinDate || 'Recently Registered',
           lastActive: data.lastActive || 'Online Now',
         });
       });
       onUpdate(students);
-    }, (err) => {
-      console.warn('Firestore real-time listener notice:', err);
-    });
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, pathForOnSnapshot);
+    }
+  );
 
-    return unsubscribe;
-  } catch (error) {
-    console.warn('Failed to attach Firestore real-time listener:', error);
-    return () => {};
-  }
+  return unsubscribe;
 }
 
 /**
  * Deletes a student record and associated user profile from Firestore.
  */
 export async function deleteStudentFromFirestore(email?: string, id?: string): Promise<boolean> {
+  if (!isFirebaseConfigured) return false;
+  const db = getDb();
+  const auth = getFirebaseAuth();
+  if (!db || !auth?.currentUser) return false;
+
+  const safeId = id ? sanitizeId(id) : '';
+  const pathForDelete = safeId ? `students/${safeId}` : 'students';
+
   try {
-    const db = getDb();
-    const deletePromises: Promise<void>[] = [];
-
-    const normalizedEmail = email ? email.toLowerCase().trim() : '';
-    const normalizedId = id ? id.trim() : '';
-
-    if (normalizedEmail) {
-      const docKey = normalizedEmail.replace(/[^a-z0-9@._-]/g, '_');
-      deletePromises.push(deleteDoc(doc(db, 'students', docKey)).catch(() => {}));
-      deletePromises.push(deleteDoc(doc(db, 'users', docKey)).catch(() => {}));
-      deletePromises.push(deleteDoc(doc(db, 'students', normalizedEmail)).catch(() => {}));
-      deletePromises.push(deleteDoc(doc(db, 'users', normalizedEmail)).catch(() => {}));
+    if (safeId) {
+      await deleteDoc(doc(db, 'students', safeId));
+      await deleteDoc(doc(db, 'users', safeId));
+    } else if (email) {
+      const q = query(collection(db, 'students'), where('email', '==', email.toLowerCase().trim()));
+      const snap = await getDocs(q);
+      for (const docSnap of snap.docs) {
+        await deleteDoc(docSnap.ref);
+      }
     }
-
-    if (normalizedId) {
-      deletePromises.push(deleteDoc(doc(db, 'students', normalizedId)).catch(() => {}));
-      deletePromises.push(deleteDoc(doc(db, 'users', normalizedId)).catch(() => {}));
-    }
-
-    // Query collections directly to catch any matching docs by email or id
-    try {
-      const [studentsSnap, usersSnap] = await Promise.all([
-        getDocs(collection(db, 'students')),
-        getDocs(collection(db, 'users'))
-      ]);
-
-      studentsSnap.forEach((docSnap) => {
-        const data = docSnap.data();
-        const docEmail = (data.email || '').toString().toLowerCase().trim();
-        const docId = (data.id || '').toString().trim();
-        const docRefId = docSnap.id.toLowerCase().trim();
-
-        if (
-          (normalizedEmail && (docEmail === normalizedEmail || docRefId === normalizedEmail || docRefId === normalizedEmail.replace(/[^a-z0-9@._-]/g, '_'))) ||
-          (normalizedId && (docId === normalizedId || docRefId === normalizedId.toLowerCase()))
-        ) {
-          deletePromises.push(deleteDoc(docSnap.ref).catch(() => {}));
-        }
-      });
-
-      usersSnap.forEach((docSnap) => {
-        const data = docSnap.data();
-        const docEmail = (data.email || '').toString().toLowerCase().trim();
-        const docId = (data.id || '').toString().trim();
-        const docRefId = docSnap.id.toLowerCase().trim();
-
-        if (
-          (normalizedEmail && (docEmail === normalizedEmail || docRefId === normalizedEmail || docRefId === normalizedEmail.replace(/[^a-z0-9@._-]/g, '_'))) ||
-          (normalizedId && (docId === normalizedId || docRefId === normalizedId.toLowerCase()))
-        ) {
-          deletePromises.push(deleteDoc(docSnap.ref).catch(() => {}));
-        }
-      });
-    } catch (e) {
-      console.warn('Collection scan for delete notice:', e);
-    }
-
-    await Promise.all(deletePromises);
     return true;
   } catch (error) {
-    console.warn('Unable to delete student from Firestore:', error);
-    return false;
+    handleFirestoreError(error, OperationType.DELETE, pathForDelete);
   }
 }
 
@@ -427,101 +428,111 @@ export async function saveCustomExamPaperToFirestore(
   userId?: string,
   userEmail?: string
 ): Promise<boolean> {
+  if (!isFirebaseConfigured) return false;
+  const db = getDb();
+  const auth = getFirebaseAuth();
+  if (!db || !auth?.currentUser) return false;
+
+  const safeUserId = sanitizeId(auth.currentUser.uid || userId || '');
+  const docKey = sanitizeId(paper.code || paper.id || `exam-${Date.now()}`);
+  const globalPaperPath = `custom_exam_papers/${docKey}`;
+
+  const payload = stripUndefined({
+    ...paper,
+    id: docKey,
+    code: paper.code || docKey,
+    userId: safeUserId,
+    uploadedByEmail: auth.currentUser.email || userEmail || paper.uploadedByEmail || '',
+    updatedAt: serverTimestamp(),
+    createdAt: paper.createdAt || new Date().toISOString(),
+  });
+
   try {
-    const db = getDb();
-    const docKey = paper.code || paper.id || `exam-${Date.now()}`;
-    const globalPaperRef = doc(db, 'custom_exam_papers', docKey);
-
-    const payload = {
-      ...paper,
-      id: docKey,
-      uploadedByEmail: userEmail || paper.uploadedByEmail || '',
-      updatedAt: serverTimestamp(),
-      createdAt: paper.createdAt || new Date().toISOString(),
-    };
-
-    await setDoc(globalPaperRef, payload, { merge: true });
-
-    if (userId) {
-      const userExamRef = doc(db, 'users', userId, 'customExams', docKey);
-      await setDoc(userExamRef, payload, { merge: true });
-    }
-
+    await setDoc(doc(db, 'custom_exam_papers', docKey), payload, { merge: true });
+    await setDoc(doc(db, 'users', safeUserId, 'customExams', docKey), payload, { merge: true });
     return true;
   } catch (error) {
-    console.warn('Firestore save custom exam paper note:', error);
-    return false;
+    handleFirestoreError(error, OperationType.WRITE, globalPaperPath);
   }
 }
 
 /**
- * Subscribes to custom exam papers from Firestore.
+ * Subscribes to custom exam papers scoped by role.
  */
 export function subscribeToCustomExamPapers(
+  userId: string,
+  isOwner: boolean,
   onUpdate: (papers: MockExamPaper[]) => void
 ): () => void {
-  try {
-    const db = getDb();
-    const papersCol = collection(db, 'custom_exam_papers');
+  if (!isFirebaseConfigured) return () => {};
+  const db = getDb();
+  const auth = getFirebaseAuth();
+  if (!db || !auth?.currentUser) return () => {};
 
-    const unsubscribe = onSnapshot(
-      papersCol,
-      (snapshot) => {
-        const papers: MockExamPaper[] = [];
-        snapshot.forEach((docSnap) => {
-          const data = docSnap.data();
-          papers.push({
-            id: docSnap.id,
-            examTitle: data.examTitle || 'Extracted NEET Mock Exam',
-            subject: data.subject || 'Full NTA NEET UG Syllabus',
-            code: data.code || docSnap.id,
-            durationMinutes: data.durationMinutes || 180,
-            totalMarks: data.totalMarks || (data.questions ? data.questions.length * 4 : 720),
-            instructions: data.instructions || [
-              'This test contains extracted NEET questions (+4 / -1 Marking).',
-              'Total duration is 180 minutes.'
-            ],
-            questions: data.questions || [],
-            createdAt: data.createdAt || '',
-            uploadedByEmail: data.uploadedByEmail || '',
-            sourcePdfName: data.sourcePdfName || '',
-            isUserUploaded: true
-          });
-        });
-        // Sort newest first
-        papers.sort((a, b) => {
-          const dateA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
-          const dateB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
-          return dateB - dateA;
-        });
-        onUpdate(papers);
-      },
-      (err) => {
-        console.warn('Custom exam papers listener note:', err);
-      }
-    );
+  const safeUserId = sanitizeId(auth.currentUser.uid || userId);
+  const pathForOnSnapshot = 'custom_exam_papers';
+  const papersCol = collection(db, pathForOnSnapshot);
+  const q = isOwner ? query(papersCol) : query(papersCol, where('userId', '==', safeUserId));
 
-    return unsubscribe;
-  } catch (error) {
-    console.warn('Failed to subscribe to custom exam papers:', error);
-    return () => {};
-  }
+  const unsubscribe = onSnapshot(
+    q,
+    (snapshot) => {
+      const papers: MockExamPaper[] = [];
+      snapshot.forEach((docSnap) => {
+        const data = docSnap.data();
+        papers.push({
+          id: docSnap.id,
+          examTitle: data.examTitle || 'Extracted NEET Mock Exam',
+          subject: data.subject || 'Full NTA NEET UG Syllabus',
+          code: data.code || docSnap.id,
+          durationMinutes: data.durationMinutes || 180,
+          totalMarks: data.totalMarks || (data.questions ? data.questions.length * 4 : 720),
+          instructions: data.instructions || [
+            'This test contains extracted NEET questions (+4 / -1 Marking).',
+            'Total duration is 180 minutes.',
+          ],
+          questions: data.questions || [],
+          createdAt: data.createdAt || '',
+          uploadedByEmail: data.uploadedByEmail || '',
+          sourcePdfName: data.sourcePdfName || '',
+          isUserUploaded: true,
+        });
+      });
+      papers.sort((a, b) => {
+        const dateA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+        const dateB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+        return dateB - dateA;
+      });
+      onUpdate(papers);
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, pathForOnSnapshot);
+    }
+  );
+
+  return unsubscribe;
 }
 
 /**
  * Deletes a custom exam paper from Firestore.
  */
 export async function deleteCustomExamPaperFromFirestore(paperCodeOrId: string, userId?: string): Promise<boolean> {
+  if (!isFirebaseConfigured) return false;
+  const db = getDb();
+  const auth = getFirebaseAuth();
+  if (!db || !auth?.currentUser) return false;
+
+  const docKey = sanitizeId(paperCodeOrId);
+  const safeUserId = sanitizeId(auth.currentUser.uid || userId || '');
+  const pathForDelete = `custom_exam_papers/${docKey}`;
+
   try {
-    const db = getDb();
-    await deleteDoc(doc(db, 'custom_exam_papers', paperCodeOrId));
-    if (userId) {
-      await deleteDoc(doc(db, 'users', userId, 'customExams', paperCodeOrId)).catch(() => {});
+    await deleteDoc(doc(db, 'custom_exam_papers', docKey));
+    if (safeUserId) {
+      await deleteDoc(doc(db, 'users', safeUserId, 'customExams', docKey)).catch(() => {});
     }
     return true;
   } catch (error) {
-    console.warn('Unable to delete custom exam paper from Firestore:', error);
-    return false;
+    handleFirestoreError(error, OperationType.DELETE, pathForDelete);
   }
 }
-

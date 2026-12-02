@@ -91,6 +91,14 @@ export interface ExamQuestion {
   marks: number;
   questionText: string;
   codeSnippet?: string;
+  imageUrl?: string;
+  imageAlt?: string;
+  matchTable?: {
+    leftTitle: string;
+    rightTitle: string;
+    rows: { leftCode: string; leftText: string; rightCode: string; rightText: string }[];
+  };
+  boxItems?: string[];
   options: string[];
   correctOptionIndex: number;
   detailedSolution: string;

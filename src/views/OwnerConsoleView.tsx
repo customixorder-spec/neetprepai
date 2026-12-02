@@ -1,7 +1,6 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { StudentRecord, UserRole, UploadedPdfRecord } from '../types';
-import { getApiUrl } from '../lib/api';
 import { 
   ShieldCheck, 
   Users, 
@@ -26,16 +25,7 @@ import {
   Trash2,
   Printer,
   Download,
-  FileText,
-  Mail,
-  Send,
-  RefreshCw,
-  ExternalLink,
-  KeyRound,
-  Check,
-  Copy,
-  Server,
-  Settings
+  FileText
 } from 'lucide-react';
 
 export const OwnerConsoleView: React.FC = () => {
@@ -48,65 +38,16 @@ export const OwnerConsoleView: React.FC = () => {
     updateStudentStatus, 
     cohortAnalytics, 
     uploadedPdfs = [], 
-    deleteUploadedPdf,
-    sendOtp
+    deleteUploadedPdf 
   } = useAuth();
 
-  const [activeTab, setActiveTab] = useState<'users' | 'analytics' | 'pdfs' | 'smtp'>('users');
+  const [activeTab, setActiveTab] = useState<'users' | 'analytics' | 'pdfs'>('users');
   const [searchTerm, setSearchTerm] = useState<string>('');
   const [statusFilter, setStatusFilter] = useState<string>('All');
   const [selectedPdfPreview, setSelectedPdfPreview] = useState<UploadedPdfRecord | null>(null);
   const [pdfSearchQuery, setPdfSearchQuery] = useState<string>('');
   const [pdfSectionFilter, setPdfSectionFilter] = useState<'ALL' | 'Physics' | 'Chemistry' | 'Botany' | 'Zoology'>('ALL');
   
-  // SMTP Test State
-  const [smtpStatus, setSmtpStatus] = useState<any>(null);
-  const [checkingSmtp, setCheckingSmtp] = useState<boolean>(false);
-  const [testEmail, setTestEmail] = useState<string>('customix.order@gmail.com');
-  const [testSending, setTestSending] = useState<boolean>(false);
-  const [testResult, setTestResult] = useState<{ success: boolean; message: string; code?: string } | null>(null);
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
-
-  const checkSmtpHealth = async () => {
-    setCheckingSmtp(true);
-    try {
-      const res = await fetch(getApiUrl('/api/auth/smtp-status'));
-      const data = await res.json();
-      setSmtpStatus(data);
-    } catch (e: any) {
-      setSmtpStatus({ configured: false, error: e.message });
-    } finally {
-      setCheckingSmtp(false);
-    }
-  };
-
-  useEffect(() => {
-    if (activeTab === 'smtp') {
-      checkSmtpHealth();
-    }
-  }, [activeTab]);
-
-  const handleSendTestOtp = async () => {
-    if (!testEmail || !testEmail.includes('@')) return;
-    setTestSending(true);
-    setTestResult(null);
-    try {
-      const res = await sendOtp(testEmail.trim(), 'login');
-      setTestResult(res);
-      // refresh smtp status
-      checkSmtpHealth();
-    } catch (e: any) {
-      setTestResult({ success: false, message: e.message || 'Failed to dispatch test OTP' });
-    } finally {
-      setTestSending(false);
-    }
-  };
-
-  const copyToClipboard = (text: string, key: string) => {
-    navigator.clipboard.writeText(text);
-    setCopiedKey(key);
-    setTimeout(() => setCopiedKey(null), 2000);
-  };
   // Delete Student Confirmation Modal State
   const [studentToDelete, setStudentToDelete] = useState<StudentRecord | null>(null);
   const [isDeleting, setIsDeleting] = useState<boolean>(false);
@@ -216,18 +157,6 @@ export const OwnerConsoleView: React.FC = () => {
             >
               <FileCheck2 className="w-3.5 h-3.5" />
               <span>PDFs Repo ({uploadedPdfs.length})</span>
-            </button>
-
-            <button
-              onClick={() => setActiveTab('smtp')}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
-                activeTab === 'smtp'
-                  ? 'bg-white text-indigo-950 font-black shadow-2xs'
-                  : 'bg-white/10 text-white hover:bg-white/20'
-              }`}
-            >
-              <Mail className="w-3.5 h-3.5" />
-              <span>SMTP & Email Engine</span>
             </button>
           </div>
         </div>
@@ -472,7 +401,7 @@ export const OwnerConsoleView: React.FC = () => {
 
         </div>
 
-      ) : activeTab === 'pdfs' ? (
+      ) : (
 
         /* STUDENT PDFS REPOSITORY MODULE (OWNER ONLY) */
         <div className="space-y-6">
@@ -600,240 +529,6 @@ export const OwnerConsoleView: React.FC = () => {
               </div>
             )}
           </div>
-        </div>
-
-      ) : (
-
-        /* SMTP CONFIGURATION & LIVE TRANSMISSION TESTER MODULE */
-        <div className="space-y-6">
-          
-          {/* Header Card */}
-          <div className="p-6 rounded-3xl bg-gradient-to-r from-slate-900 via-indigo-950 to-purple-950 text-white border border-indigo-800/60 shadow-xl space-y-3">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-              <div className="space-y-1">
-                <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-indigo-500/30 text-indigo-300 border border-indigo-400/30 text-[10px] font-bold">
-                  <Mail className="w-3.5 h-3.5 text-indigo-400" />
-                  <span>Real Email Dispatch Engine</span>
-                </div>
-                <h2 className="text-xl font-black text-white flex items-center gap-2">
-                  <span>Gmail SMTP & OTP Delivery Center</span>
-                </h2>
-                <p className="text-xs text-slate-300 max-w-2xl leading-relaxed">
-                  Send OTP verification codes directly to real student inboxes via Google Mail (Gmail SMTP). Configure your 16-character App Password once to enable live email delivery.
-                </p>
-              </div>
-
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={checkSmtpHealth}
-                  disabled={checkingSmtp}
-                  className="px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${checkingSmtp ? 'animate-spin' : ''}`} />
-                  <span>{checkingSmtp ? 'Checking...' : 'Refresh Status'}</span>
-                </button>
-              </div>
-            </div>
-
-            {/* Current Status Pill */}
-            {smtpStatus && (
-              <div className="pt-2 border-t border-indigo-800/40 flex flex-wrap items-center gap-3 text-xs">
-                <div className="flex items-center gap-2">
-                  <span className="text-slate-400">Status:</span>
-                  {smtpStatus.configured ? (
-                    <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-bold flex items-center gap-1">
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                      <span>SMTP Ready ({smtpStatus.user})</span>
-                    </span>
-                  ) : (
-                    <span className="px-2.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 font-bold flex items-center gap-1">
-                      <AlertTriangle className="w-3.5 h-3.5" />
-                      <span>Credentials Pending Setup</span>
-                    </span>
-                  )}
-                </div>
-                <div className="text-slate-400">
-                  Provider: <strong className="text-white">{smtpStatus.provider || 'Gmail'}</strong>
-                </div>
-              </div>
-            )}
-          </div>
-
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-            
-            {/* Live Test Dispatcher Card */}
-            <div className="lg:col-span-5 p-6 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs space-y-4">
-              <div className="space-y-1 border-b border-slate-100 dark:border-slate-800 pb-3">
-                <h3 className="text-sm font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
-                  <Send className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
-                  <span>Send Test OTP to Email Inbox</span>
-                </h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Trigger an immediate real email OTP transmission to verify your SMTP connection.
-                </p>
-              </div>
-
-              <div className="space-y-3">
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
-                    Target Recipient Email Address
-                  </label>
-                  <input
-                    type="email"
-                    value={testEmail}
-                    onChange={(e) => setTestEmail(e.target.value)}
-                    placeholder="e.g. customix.order@gmail.com"
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500"
-                  />
-                </div>
-
-                <button
-                  type="button"
-                  onClick={handleSendTestOtp}
-                  disabled={testSending || !testEmail}
-                  className="w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
-                >
-                  {testSending ? (
-                    <>
-                      <RefreshCw className="w-4 h-4 animate-spin" />
-                      <span>Transmitting Email via SMTP...</span>
-                    </>
-                  ) : (
-                    <>
-                      <Send className="w-4 h-4" />
-                      <span>Send Live OTP Email Now</span>
-                    </>
-                  )}
-                </button>
-
-                {/* Test Result Message */}
-                {testResult && (
-                  <div className={`p-3.5 rounded-2xl text-xs space-y-1.5 animate-fadeIn ${
-                    testResult.success 
-                      ? 'bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200' 
-                      : 'bg-rose-50 dark:bg-rose-950/60 border border-rose-300 dark:border-rose-800 text-rose-800 dark:text-rose-200'
-                  }`}>
-                    <div className="font-bold flex items-center gap-1.5">
-                      {testResult.success ? <CheckCircle2 className="w-4 h-4 text-emerald-500" /> : <AlertTriangle className="w-4 h-4 text-rose-500" />}
-                      <span>{testResult.success ? 'OTP Email Dispatched Successfully!' : 'Email Dispatch Result'}</span>
-                    </div>
-                    <p className="leading-relaxed">{testResult.message}</p>
-                    {testResult.code && (
-                      <p className="font-mono text-[11px] pt-1">
-                        Generated Security OTP: <strong className="text-indigo-600 dark:text-indigo-400 font-bold">{testResult.code}</strong>
-                      </p>
-                    )}
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* Step-by-Step Configuration Guide */}
-            <div className="lg:col-span-7 p-6 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs space-y-4">
-              <div className="space-y-1 border-b border-slate-100 dark:border-slate-800 pb-3">
-                <h3 className="text-sm font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
-                  <Settings className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-                  <span>How to Setup Gmail SMTP (3 Quick Steps)</span>
-                </h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Google requires a 16-character App Password (not your regular account password) for secure mail sending.
-                </p>
-              </div>
-
-              <div className="space-y-4 text-xs">
-                {/* Step 1 */}
-                <div className="flex gap-3 items-start">
-                  <div className="w-6 h-6 rounded-lg bg-indigo-100 dark:bg-indigo-950 text-indigo-600 dark:text-indigo-400 font-black flex items-center justify-center shrink-0 text-xs">
-                    1
-                  </div>
-                  <div className="space-y-1 flex-1">
-                    <p className="font-bold text-slate-900 dark:text-white">Enable 2-Step Verification on Google</p>
-                    <p className="text-slate-600 dark:text-slate-400 text-[11px] leading-relaxed">
-                      Make sure 2-Step Verification is active on your Google account (<strong className="text-indigo-600 dark:text-indigo-400">customix.order@gmail.com</strong>).
-                    </p>
-                    <a
-                      href="https://myaccount.google.com/security"
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex items-center gap-1 text-[11px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline"
-                    >
-                      <span>Google Account Security</span>
-                      <ExternalLink className="w-3 h-3" />
-                    </a>
-                  </div>
-                </div>
-
-                {/* Step 2 */}
-                <div className="flex gap-3 items-start">
-                  <div className="w-6 h-6 rounded-lg bg-indigo-100 dark:bg-indigo-950 text-indigo-600 dark:text-indigo-400 font-black flex items-center justify-center shrink-0 text-xs">
-                    2
-                  </div>
-                  <div className="space-y-1 flex-1">
-                    <p className="font-bold text-slate-900 dark:text-white">Generate a 16-Character App Password</p>
-                    <p className="text-slate-600 dark:text-slate-400 text-[11px] leading-relaxed">
-                      Visit the App Passwords page, name the app "NEET Prep App", and click <strong>Create</strong>. Copy the generated 16-letter code.
-                    </p>
-                    <a
-                      href="https://myaccount.google.com/apppasswords"
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex items-center gap-1 text-[11px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline"
-                    >
-                      <span>Open Google App Passwords</span>
-                      <ExternalLink className="w-3 h-3" />
-                    </a>
-                  </div>
-                </div>
-
-                {/* Step 3 */}
-                <div className="flex gap-3 items-start">
-                  <div className="w-6 h-6 rounded-lg bg-indigo-100 dark:bg-indigo-950 text-indigo-600 dark:text-indigo-400 font-black flex items-center justify-center shrink-0 text-xs">
-                    3
-                  </div>
-                  <div className="space-y-2 flex-1">
-                    <p className="font-bold text-slate-900 dark:text-white">Add Variables to AI Studio Secrets Panel</p>
-                    <p className="text-slate-600 dark:text-slate-400 text-[11px] leading-relaxed">
-                      Open AI Studio Settings &gt; Secrets / Environment Variables and add these two keys:
-                    </p>
-                    
-                    <div className="bg-slate-900 text-slate-200 p-3 rounded-xl font-mono text-[11px] space-y-2 border border-slate-800">
-                      <div className="flex items-center justify-between">
-                        <div>
-                          <span className="text-indigo-400">SMTP_USER</span>="customix.order@gmail.com"
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => copyToClipboard('customix.order@gmail.com', 'user')}
-                          className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[10px] flex items-center gap-1 cursor-pointer"
-                        >
-                          {copiedKey === 'user' ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-                          <span>{copiedKey === 'user' ? 'Copied' : 'Copy'}</span>
-                        </button>
-                      </div>
-
-                      <div className="flex items-center justify-between">
-                        <div>
-                          <span className="text-indigo-400">SMTP_PASS</span>="your 16 char app password"
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => copyToClipboard('SMTP_PASS', 'pass')}
-                          className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[10px] flex items-center gap-1 cursor-pointer"
-                        >
-                          {copiedKey === 'pass' ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-                          <span>{copiedKey === 'pass' ? 'Copied' : 'Copy Name'}</span>
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-
-              </div>
-            </div>
-
-          </div>
-
         </div>
       )}
 

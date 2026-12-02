@@ -2,64 +2,301 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Global default deny
+    // Global Safety Net (Default Deny)
     match /{document=**} {
       allow read, write: if false;
     }
 
-    // Helper functions
+    // Core Primitives
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
     function isSignedIn() {
       return request.auth != null;
     }
 
-    function isOwner(userId) {
-      return isSignedIn() && (request.auth.uid == userId || request.auth.token.email == userId);
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isEmailVerified() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        request.auth.token.email == 'vaibhavvarshney.in@gmail.com'
+      );
+    }
+
+    function isValidUser(data) {
+      return data.keys().hasAll(['id', 'name', 'email', 'role', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'name', 'email', 'role', 'avatar', 'enrolledSubjects',
+          'targetExams', 'studyStreak', 'overallAccuracy', 'totalQuestionsSolved',
+          'studyHoursThisWeek', 'studyTimeTodaySeconds', 'lastStreakDate', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 200
+        && data.email is string && data.email.size() > 0 && data.email.size() <= 254
+        && data.role in ['student', 'owner']
+        && data.updatedAt == request.time
+        && (!('avatar' in data) || (data.avatar is string && data.avatar.size() <= 1000))
+        && (!('enrolledSubjects' in data) || (data.enrolledSubjects is list && data.enrolledSubjects.size() <= 20 && (data.enrolledSubjects.size() == 0 || data.enrolledSubjects[0] is string)))
+        && (!('targetExams' in data) || (data.targetExams is list && data.targetExams.size() <= 20 && (data.targetExams.size() == 0 || data.targetExams[0] is map)))
+        && (!('studyStreak' in data) || data.studyStreak is number)
+        && (!('overallAccuracy' in data) || data.overallAccuracy is number)
+        && (!('totalQuestionsSolved' in data) || data.totalQuestionsSolved is number)
+        && (!('studyHoursThisWeek' in data) || data.studyHoursThisWeek is number)
+        && (!('studyTimeTodaySeconds' in data) || data.studyTimeTodaySeconds is number)
+        && (!('lastStreakDate' in data) || data.lastStreakDate == null || (data.lastStreakDate is string && data.lastStreakDate.size() <= 100));
+    }
+
+    function isValidStudent(data) {
+      return data.keys().hasAll(['id', 'name', 'email', 'role', 'status', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'name', 'email', 'role', 'enrolledSubjects', 'status',
+          'accuracyRate', 'testsCompleted', 'joinDate', 'lastActive', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 200
+        && data.email is string && data.email.size() > 0 && data.email.size() <= 254
+        && data.role in ['student', 'owner']
+        && data.status in ['Active', 'Inactive', 'Flagged']
+        && data.updatedAt == request.time
+        && (!('enrolledSubjects' in data) || (data.enrolledSubjects is list && data.enrolledSubjects.size() <= 20 && (data.enrolledSubjects.size() == 0 || data.enrolledSubjects[0] is string)))
+        && (!('accuracyRate' in data) || data.accuracyRate is number)
+        && (!('testsCompleted' in data) || data.testsCompleted is number)
+        && (!('joinDate' in data) || (data.joinDate is string && data.joinDate.size() <= 100))
+        && (!('lastActive' in data) || (data.lastActive is string && data.lastActive.size() <= 100));
+    }
+
+    function isValidPracticeSet(data) {
+      return data.keys().hasAll(['id', 'title', 'subject', 'userId', 'questions', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'title', 'subject', 'sourceType', 'dateCreated', 'questions',
+          'score', 'completed', 'userId', 'userEmail', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.userId)
+        && data.title is string && data.title.size() > 0 && data.title.size() <= 300
+        && data.subject is string && data.subject.size() > 0 && data.subject.size() <= 120
+        && data.questions is list && data.questions.size() <= 250 && (data.questions.size() == 0 || data.questions[0] is map)
+        && data.updatedAt == request.time
+        && (!('sourceType' in data) || (data.sourceType is string && data.sourceType.size() <= 80))
+        && (!('dateCreated' in data) || (data.dateCreated is string && data.dateCreated.size() <= 100))
+        && (!('score' in data) || data.score is number)
+        && (!('completed' in data) || data.completed is bool)
+        && (!('userEmail' in data) || (data.userEmail is string && data.userEmail.size() <= 254));
+    }
+
+    function isValidUploadedPdf(data) {
+      return data.keys().hasAll(['id', 'fileName', 'uploadedByUserId', 'uploadedByEmail', 'subject', 'createdAt'])
+        && data.keys().hasOnly([
+          'id', 'fileName', 'fileSize', 'uploadedByUserId', 'uploadedByName',
+          'uploadedByEmail', 'uploadedAt', 'subject', 'selectedChapters',
+          'numQuestionsExtracted', 'snippetPreview', 'status', 'fullExamData', 'createdAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.uploadedByUserId)
+        && data.fileName is string && data.fileName.size() > 0 && data.fileName.size() <= 300
+        && data.uploadedByEmail is string && data.uploadedByEmail.size() > 0 && data.uploadedByEmail.size() <= 254
+        && data.subject is string && data.subject.size() > 0 && data.subject.size() <= 120
+        && data.createdAt == request.time
+        && (!('fileSize' in data) || (data.fileSize is string && data.fileSize.size() <= 60))
+        && (!('uploadedByName' in data) || (data.uploadedByName is string && data.uploadedByName.size() <= 200))
+        && (!('uploadedAt' in data) || (data.uploadedAt is string && data.uploadedAt.size() <= 100))
+        && (!('selectedChapters' in data) || (data.selectedChapters is list && data.selectedChapters.size() <= 50 && (data.selectedChapters.size() == 0 || data.selectedChapters[0] is string)))
+        && (!('numQuestionsExtracted' in data) || data.numQuestionsExtracted is number)
+        && (!('snippetPreview' in data) || (data.snippetPreview is string && data.snippetPreview.size() <= 5000))
+        && (!('status' in data) || (data.status is string && data.status.size() <= 40))
+        && (!('fullExamData' in data) || data.fullExamData is map);
+    }
+
+    function isValidCustomExamPaper(data) {
+      return data.keys().hasAll(['id', 'examTitle', 'code', 'durationMinutes', 'questions', 'userId', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'examTitle', 'subject', 'code', 'durationMinutes', 'totalMarks',
+          'instructions', 'questions', 'userId', 'uploadedByEmail', 'createdAt',
+          'sourcePdfName', 'isUserUploaded', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.userId)
+        && data.examTitle is string && data.examTitle.size() > 0 && data.examTitle.size() <= 300
+        && data.code is string && data.code.size() > 0 && data.code.size() <= 128
+        && data.durationMinutes is number && data.durationMinutes > 0 && data.durationMinutes <= 600
+        && data.questions is list && data.questions.size() <= 250 && (data.questions.size() == 0 || data.questions[0] is map)
+        && data.updatedAt == request.time
+        && (!('subject' in data) || (data.subject is string && data.subject.size() <= 120))
+        && (!('totalMarks' in data) || data.totalMarks is number)
+        && (!('instructions' in data) || (data.instructions is list && data.instructions.size() <= 30 && (data.instructions.size() == 0 || data.instructions[0] is string)))
+        && (!('uploadedByEmail' in data) || (data.uploadedByEmail is string && data.uploadedByEmail.size() <= 254))
+        && (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 100))
+        && (!('sourcePdfName' in data) || (data.sourcePdfName is string && data.sourcePdfName.size() <= 300))
+        && (!('isUserUploaded' in data) || data.isUserUploaded is bool);
+    }
+
+    // Admins Collection (Read own admin doc only)
+    match /admins/{adminId} {
+      allow get: if isSignedIn() && isValidId(adminId) && adminId == request.auth.uid;
+      allow list, create, update, delete: if false;
     }
 
     // Users Collection
     match /users/{userId} {
-      allow read: if isSignedIn();
-      allow create, update: if isSignedIn();
-      allow delete: if isSignedIn();
+      allow get: if isSignedIn() && isValidId(userId) && (userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().id == request.auth.uid || isAdmin());
+      allow create: if isEmailVerified() && isValidId(userId) && isValidUser(incoming())
+        && userId == request.auth.uid
+        && incoming().id == request.auth.uid
+        && incoming().email == request.auth.token.email
+        && (incoming().role == 'student' || isAdmin());
+      allow update: if isEmailVerified() && isValidId(userId) && isValidUser(incoming()) && (
+        isAdmin() || (
+          userId == request.auth.uid
+          && incoming().id == existing().id
+          && incoming().email == existing().email
+          && incoming().role == existing().role
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'avatar', 'enrolledSubjects', 'targetExams',
+            'studyStreak', 'overallAccuracy', 'totalQuestionsSolved',
+            'studyHoursThisWeek', 'studyTimeTodaySeconds', 'lastStreakDate', 'updatedAt'
+          ])
+        )
+      );
+      allow delete: if isAdmin() || (isEmailVerified() && isValidId(userId) && userId == request.auth.uid);
 
-      // Practice Sets Subcollection
+      // User Practice Sets Subcollection
       match /practiceSets/{setId} {
-        allow read, write: if isSignedIn();
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(setId) && (userId == request.auth.uid || isAdmin());
+        allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+        allow create: if isEmailVerified() && isValidId(userId) && isValidId(setId) && isValidPracticeSet(incoming())
+          && (userId == request.auth.uid || isAdmin())
+          && incoming().userId == userId;
+        allow update: if isEmailVerified() && isValidId(userId) && isValidId(setId) && isValidPracticeSet(incoming()) && (
+          isAdmin() || (
+            userId == request.auth.uid
+            && incoming().userId == existing().userId
+            && incoming().id == existing().id
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'subject', 'sourceType', 'dateCreated', 'questions',
+              'score', 'completed', 'userEmail', 'updatedAt'
+            ])
+          )
+        );
+        allow delete: if isAdmin() || (isEmailVerified() && isValidId(userId) && isValidId(setId) && userId == request.auth.uid);
       }
 
-      // Custom Exams Subcollection
+      // User Custom Exams Subcollection
       match /customExams/{examId} {
-        allow read, write: if isSignedIn();
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(examId) && (userId == request.auth.uid || isAdmin());
+        allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+        allow create: if isEmailVerified() && isValidId(userId) && isValidId(examId) && isValidCustomExamPaper(incoming())
+          && (userId == request.auth.uid || isAdmin())
+          && incoming().userId == userId;
+        allow update: if isEmailVerified() && isValidId(userId) && isValidId(examId) && isValidCustomExamPaper(incoming()) && (
+          isAdmin() || (
+            userId == request.auth.uid
+            && incoming().userId == existing().userId
+            && incoming().id == existing().id
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'examTitle', 'subject', 'code', 'durationMinutes', 'totalMarks',
+              'instructions', 'questions', 'uploadedByEmail', 'createdAt',
+              'sourcePdfName', 'isUserUploaded', 'updatedAt'
+            ])
+          )
+        );
+        allow delete: if isAdmin() || (isEmailVerified() && isValidId(userId) && isValidId(examId) && userId == request.auth.uid);
       }
     }
 
     // Student Directory Collection
     match /students/{studentId} {
-      allow read: if isSignedIn();
-      allow create, update: if isSignedIn();
-      allow delete: if isSignedIn();
+      allow get: if isSignedIn() && isValidId(studentId) && (studentId == request.auth.uid || existing().id == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().id == request.auth.uid || isAdmin());
+      allow create: if isEmailVerified() && isValidId(studentId) && isValidStudent(incoming())
+        && (isAdmin() || (studentId == request.auth.uid && incoming().id == request.auth.uid && incoming().email == request.auth.token.email && incoming().role == 'student'));
+      allow update: if isEmailVerified() && isValidId(studentId) && isValidStudent(incoming()) && (
+        isAdmin() || (
+          studentId == request.auth.uid
+          && incoming().id == existing().id
+          && incoming().email == existing().email
+          && incoming().role == existing().role
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'enrolledSubjects', 'status', 'accuracyRate',
+            'testsCompleted', 'joinDate', 'lastActive', 'updatedAt'
+          ])
+        )
+      );
+      allow delete: if isAdmin() || (isEmailVerified() && isValidId(studentId) && studentId == request.auth.uid);
     }
 
-    // Global Practice Sets Collection
+    // Practice Sets Collection
     match /practice_sets/{setId} {
-      allow read: if isSignedIn();
-      allow create, update: if isSignedIn();
-      allow delete: if isSignedIn();
+      allow get: if isSignedIn() && isValidId(setId) && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow create: if isEmailVerified() && isValidId(setId) && isValidPracticeSet(incoming())
+        && (incoming().userId == request.auth.uid || isAdmin());
+      allow update: if isEmailVerified() && isValidId(setId) && isValidPracticeSet(incoming()) && (
+        isAdmin() || (
+          existing().userId == request.auth.uid
+          && incoming().userId == existing().userId
+          && incoming().id == existing().id
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'subject', 'sourceType', 'dateCreated', 'questions',
+            'score', 'completed', 'userEmail', 'updatedAt'
+          ])
+        )
+      );
+      allow delete: if isAdmin() || (isEmailVerified() && isValidId(setId) && existing().userId == request.auth.uid);
     }
 
-    // Global Custom Exam Papers Collection
+    // Custom Exam Papers Collection
     match /custom_exam_papers/{paperId} {
-      allow read: if isSignedIn();
-      allow create, update: if isSignedIn();
-      allow delete: if isSignedIn();
+      allow get: if isSignedIn() && isValidId(paperId) && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow create: if isEmailVerified() && isValidId(paperId) && isValidCustomExamPaper(incoming())
+        && (incoming().userId == request.auth.uid || isAdmin());
+      allow update: if isEmailVerified() && isValidId(paperId) && isValidCustomExamPaper(incoming()) && (
+        isAdmin() || (
+          existing().userId == request.auth.uid
+          && incoming().userId == existing().userId
+          && incoming().id == existing().id
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'examTitle', 'subject', 'code', 'durationMinutes', 'totalMarks',
+            'instructions', 'questions', 'uploadedByEmail', 'createdAt',
+            'sourcePdfName', 'isUserUploaded', 'updatedAt'
+          ])
+        )
+      );
+      allow delete: if isAdmin() || (isEmailVerified() && isValidId(paperId) && existing().userId == request.auth.uid);
     }
 
     // Uploaded PDFs Collection
     match /uploaded_pdfs/{pdfId} {
-      allow read: if isSignedIn();
-      allow create, update: if isSignedIn();
-      allow delete: if isSignedIn();
+      allow get: if isSignedIn() && isValidId(pdfId) && (existing().uploadedByUserId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().uploadedByUserId == request.auth.uid || isAdmin());
+      allow create: if isEmailVerified() && isValidId(pdfId) && isValidUploadedPdf(incoming())
+        && (incoming().uploadedByUserId == request.auth.uid || isAdmin());
+      allow update: if isEmailVerified() && isValidId(pdfId) && isValidUploadedPdf(incoming()) && (
+        isAdmin() || (
+          existing().uploadedByUserId == request.auth.uid
+          && incoming().uploadedByUserId == existing().uploadedByUserId
+          && incoming().id == existing().id
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'fileName', 'fileSize', 'uploadedByName', 'uploadedByEmail',
+            'uploadedAt', 'subject', 'selectedChapters', 'numQuestionsExtracted',
+            'snippetPreview', 'status', 'fullExamData', 'createdAt'
+          ])
+        )
+      );
+      allow delete: if isAdmin() || (isEmailVerified() && isValidId(pdfId) && existing().uploadedByUserId == request.auth.uid);
     }
   }
 }
-

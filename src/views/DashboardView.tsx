@@ -20,7 +20,6 @@ import {
   TrendingUp,
   BarChart3
 } from 'lucide-react';
-import { getApiUrl } from '../lib/api';
 
 export const DashboardView: React.FC = () => {
   const { currentUser, practiceSets, setActiveView, setSelectedPracticeSet } = useAuth();
@@ -136,7 +135,7 @@ export const DashboardView: React.FC = () => {
       .map(p => p.title || p.subject);
 
     try {
-      const res = await fetch(getApiUrl('/api/gemini/recommendations'), {
+      const res = await fetch('/api/gemini/recommendations', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -146,12 +145,14 @@ export const DashboardView: React.FC = () => {
         }),
       });
       const data = await res.json();
-      if (data.success && data.data) {
+      if (res.ok && data.success && data.data) {
         setRecommendations(data.data.recommendations || []);
         if (data.data.studyFocusMessage) setFocusMessage(data.data.studyFocusMessage);
+      } else if (data.error) {
+        setFocusMessage(data.error);
       }
-    } catch (err) {
-      console.error('Recommendations error:', err);
+    } catch (err: any) {
+      setFocusMessage(err?.message || 'Unable to refresh AI recommendations right now.');
     } finally {
       setIsLoadingRecs(false);
     }

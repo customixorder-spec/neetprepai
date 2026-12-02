@@ -2,105 +2,123 @@
   "entities": {
     "User": {
       "title": "User Profile",
-      "description": "Registered platform user profile",
+      "description": "Registered platform user profile synced with Google Sign-In",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "name": { "type": "string" },
-        "email": { "type": "string" },
-        "role": { "type": "string", "enum": ["student", "owner"] },
-        "avatar": { "type": "string" },
-        "gradeLevel": { "type": "string" },
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 200 },
+        "email": { "type": "string", "maxLength": 254 },
+        "role": { "type": "string", "enum": ["student", "owner"], "maxLength": 20 },
+        "avatar": { "type": "string", "maxLength": 1000 },
         "enrolledSubjects": { "type": "array" },
+        "targetExams": { "type": "array" },
         "studyStreak": { "type": "number" },
-        "xpPoints": { "type": "number" },
         "overallAccuracy": { "type": "number" },
         "totalQuestionsSolved": { "type": "number" },
-        "studyHoursThisWeek": { "type": "number" }
+        "studyHoursThisWeek": { "type": "number" },
+        "studyTimeTodaySeconds": { "type": "number" },
+        "lastStreakDate": { "type": "string", "maxLength": 100 },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["email", "name", "role"]
+      "required": ["id", "email", "name", "role", "updatedAt"]
     },
     "Student": {
       "title": "Student Record",
-      "description": "Student directory entry",
+      "description": "Student directory entry visible to owner console and own student",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "name": { "type": "string" },
-        "email": { "type": "string" },
-        "role": { "type": "string" },
-        "gradeLevel": { "type": "string" },
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 200 },
+        "email": { "type": "string", "maxLength": 254 },
+        "role": { "type": "string", "enum": ["student", "owner"], "maxLength": 20 },
         "enrolledSubjects": { "type": "array" },
-        "status": { "type": "string" },
+        "status": { "type": "string", "enum": ["Active", "Inactive", "Flagged"], "maxLength": 30 },
         "accuracyRate": { "type": "number" },
         "testsCompleted": { "type": "number" },
-        "joinDate": { "type": "string" },
-        "lastActive": { "type": "string" }
+        "joinDate": { "type": "string", "maxLength": 100 },
+        "lastActive": { "type": "string", "maxLength": 100 },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["email", "name"]
+      "required": ["id", "email", "name", "role", "status", "updatedAt"]
     },
     "PracticeSet": {
       "title": "Practice Set Record",
-      "description": "MCQ Practice Set or Exam Result",
+      "description": "MCQ Practice Set or Exam Result owned by a user",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "title": { "type": "string" },
-        "subject": { "type": "string" },
-        "sourceType": { "type": "string" },
-        "dateCreated": { "type": "string" },
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 300 },
+        "subject": { "type": "string", "maxLength": 120 },
+        "sourceType": { "type": "string", "maxLength": 80 },
+        "dateCreated": { "type": "string", "maxLength": 100 },
         "questions": { "type": "array" },
         "score": { "type": "number" },
         "completed": { "type": "boolean" },
-        "userId": { "type": "string" },
-        "userEmail": { "type": "string" }
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userEmail": { "type": "string", "maxLength": 254 },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["title", "subject"]
+      "required": ["id", "title", "subject", "userId", "questions", "updatedAt"]
     },
     "UploadedPdf": {
       "title": "Uploaded PDF Record",
       "description": "Uploaded student document metadata and extracted content",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "fileName": { "type": "string" },
-        "fileSize": { "type": "string" },
-        "uploadedByUserId": { "type": "string" },
-        "uploadedByName": { "type": "string" },
-        "uploadedByEmail": { "type": "string" },
-        "uploadedAt": { "type": "string" },
-        "subject": { "type": "string" },
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fileName": { "type": "string", "maxLength": 300 },
+        "fileSize": { "type": "string", "maxLength": 60 },
+        "uploadedByUserId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uploadedByName": { "type": "string", "maxLength": 200 },
+        "uploadedByEmail": { "type": "string", "maxLength": 254 },
+        "uploadedAt": { "type": "string", "maxLength": 100 },
+        "subject": { "type": "string", "maxLength": 120 },
         "selectedChapters": { "type": "array" },
         "numQuestionsExtracted": { "type": "number" },
-        "snippetPreview": { "type": "string" },
-        "status": { "type": "string" }
+        "snippetPreview": { "type": "string", "maxLength": 5000 },
+        "status": { "type": "string", "maxLength": 40 },
+        "fullExamData": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["id", "fileName", "uploadedByEmail"]
+      "required": ["id", "fileName", "uploadedByUserId", "uploadedByEmail", "subject", "createdAt"]
     },
     "CustomExamPaper": {
       "title": "Custom Exam Paper",
       "description": "Extracted NEET exam papers from user PDFs and custom tests",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "examTitle": { "type": "string" },
-        "subject": { "type": "string" },
-        "code": { "type": "string" },
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "examTitle": { "type": "string", "maxLength": 300 },
+        "subject": { "type": "string", "maxLength": 120 },
+        "code": { "type": "string", "maxLength": 128 },
         "durationMinutes": { "type": "number" },
         "totalMarks": { "type": "number" },
         "instructions": { "type": "array" },
         "questions": { "type": "array" },
-        "uploadedByEmail": { "type": "string" },
-        "createdAt": { "type": "string" },
-        "sourcePdfName": { "type": "string" }
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uploadedByEmail": { "type": "string", "maxLength": 254 },
+        "createdAt": { "type": "string", "maxLength": 100 },
+        "sourcePdfName": { "type": "string", "maxLength": 300 },
+        "isUserUploaded": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["examTitle", "code", "durationMinutes", "questions"]
+      "required": ["id", "examTitle", "code", "durationMinutes", "questions", "userId", "updatedAt"]
+    },
+    "Admin": {
+      "title": "Admin Record",
+      "description": "Platform administrator UID allowlist",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 254 }
+      },
+      "required": ["uid", "email"]
     }
   },
   "firestore": {
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/User" },
-      "description": "User profiles collection"
+      "description": "User profiles collection keyed by Firebase Auth UID"
     },
     "/users/{userId}/practiceSets/{setId}": {
       "schema": { "$ref": "#/entities/PracticeSet" },
@@ -116,15 +134,19 @@
     },
     "/practice_sets/{setId}": {
       "schema": { "$ref": "#/entities/PracticeSet" },
-      "description": "Global practice sets collection"
+      "description": "Practice sets collection scoped by userId"
     },
     "/custom_exam_papers/{paperId}": {
       "schema": { "$ref": "#/entities/CustomExamPaper" },
-      "description": "Global custom exam papers collection"
+      "description": "Custom exam papers collection scoped by userId"
     },
     "/uploaded_pdfs/{pdfId}": {
       "schema": { "$ref": "#/entities/UploadedPdf" },
-      "description": "Uploaded PDF documents collection"
+      "description": "Uploaded PDF documents collection scoped by uploadedByUserId"
+    },
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/Admin" },
+      "description": "Admin role documents"
     }
   }
 }

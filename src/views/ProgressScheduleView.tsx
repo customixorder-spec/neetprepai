@@ -18,7 +18,6 @@ import {
   Zap,
   BookOpen
 } from 'lucide-react';
-import { getApiUrl } from '../lib/api';
 
 export const ProgressScheduleView: React.FC = () => {
   const { currentUser, schedule, updateSchedule, toggleScheduleTask, setActiveView, practiceSets } = useAuth();
@@ -30,18 +29,20 @@ export const ProgressScheduleView: React.FC = () => {
   const [targetExamDate, setTargetExamDate] = useState<string>('In 3 Weeks (Oct 28)');
   const [dailyHours, setDailyHours] = useState<number>(3);
   const [isGeneratingSchedule, setIsGeneratingSchedule] = useState<boolean>(false);
+  const [scheduleError, setScheduleError] = useState<string | null>(null);
 
   if (!currentUser) return null;
 
   // Handle AI Schedule Generation
   const handleGenerateSchedule = async () => {
     setIsGeneratingSchedule(true);
+    setScheduleError(null);
     const realWeakTopics = practiceSets
       .filter(p => (p.score || 0) < 80)
       .map(p => p.title || p.subject);
 
     try {
-      const res = await fetch(getApiUrl('/api/gemini/generate-schedule'), {
+      const res = await fetch('/api/gemini/generate-schedule', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -54,12 +55,14 @@ export const ProgressScheduleView: React.FC = () => {
       });
 
       const data = await res.json();
-      if (data.success && data.schedule) {
+      if (res.ok && data.success && data.schedule) {
         updateSchedule(data.schedule);
         setSelectedDayIdx(0);
+      } else {
+        setScheduleError(data.error || 'Failed to generate AI schedule.');
       }
-    } catch (err) {
-      console.error('Schedule generation error:', err);
+    } catch (err: any) {
+      setScheduleError(err?.message || 'Unable to connect to the AI schedule service.');
     } finally {
       setIsGeneratingSchedule(false);
     }
@@ -173,6 +176,12 @@ export const ProgressScheduleView: React.FC = () => {
                   </>
                 )}
               </button>
+
+              {scheduleError && (
+                <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 text-[11px] text-rose-700 dark:text-rose-300 font-medium">
+                  {scheduleError}
+                </div>
+              )}
             </div>
 
             {/* 7-Day Selector Bar */}

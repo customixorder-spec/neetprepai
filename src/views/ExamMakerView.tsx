@@ -2,7 +2,6 @@ import React, { useState, useEffect, useRef } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { MockExamPaper, ExamQuestion, UploadedPdfRecord } from '../types';
 import { AUTHENTIC_NEET_MOCK_PAPERS } from '../data/neetMockPapers';
-import { getApiUrl } from '../lib/api';
 import { 
   GraduationCap, 
   Sparkles, 
@@ -32,7 +31,8 @@ import {
   AlertCircle,
   Database,
   Calendar,
-  SunMedium
+  SunMedium,
+  Eye
 } from 'lucide-react';
 import { useWakeLock } from '../lib/useWakeLock';
 
@@ -47,6 +47,25 @@ interface PrioritizedNCERTChapter {
   highYieldDiagrams?: string;
   recommendedStudyAction: string;
   estimatedMinutes?: number;
+}
+
+interface SavedExamProgress {
+  paperKey: string;
+  examTitle: string;
+  userAnswers: { [qId: string]: number };
+  currentQIndex: number;
+  timeLeft: number;
+  isSubmitted: boolean;
+  examResult: { score: number; totalMarks: number; grade: string; percentage: number } | null;
+  ncertAnalysis?: {
+    summary: string;
+    prioritizedChapters: PrioritizedNCERTChapter[];
+  } | null;
+  attemptedCount: number;
+  correctCount: number;
+  wrongCount: number;
+  totalQuestions: number;
+  lastUpdatedAt: string;
 }
 
 type MakerTab = 'pdf-extract' | 'random-test' | 'pre-made' | 'my-library';
@@ -95,6 +114,7 @@ export const ExamMakerView: React.FC = () => {
 
   // NCERT Chapter Analysis State
   const [isAnalyzingIncorrect, setIsAnalyzingIncorrect] = useState<boolean>(false);
+  const [analysisError, setAnalysisError] = useState<string | null>(null);
   const [ncertAnalysis, setNcertAnalysis] = useState<{
     summary: string;
     prioritizedChapters: PrioritizedNCERTChapter[];
@@ -102,13 +122,81 @@ export const ExamMakerView: React.FC = () => {
   const [savedChapters, setSavedChapters] = useState<{ [key: string]: boolean }>({});
   const [activeAnalysisTab, setActiveAnalysisTab] = useState<'all' | 'urgent' | 'high'>('all');
 
+  const getPaperKey = (paper: MockExamPaper) => paper.code || paper.id || paper.examTitle;
+  const progressStorageKey = currentUser ? `neet_exam_progress_${currentUser.id}` : '';
+
+  const [savedProgressMap, setSavedProgressMap] = useState<{ [paperKey: string]: SavedExamProgress }>({});
+
+  useEffect(() => {
+    if (!progressStorageKey) {
+      setSavedProgressMap({});
+      return;
+    }
+    try {
+      const raw = localStorage.getItem(progressStorageKey);
+      setSavedProgressMap(raw ? JSON.parse(raw) : {});
+    } catch {
+      setSavedProgressMap({});
+    }
+  }, [progressStorageKey]);
+
+  const persistExamProgress = (
+    exam: MockExamPaper,
+    answers: { [qId: string]: number },
+    qIndex: number,
+    remainingTime: number,
+    submitted: boolean,
+    result: { score: number; totalMarks: number; grade: string; percentage: number } | null,
+    analysis: { summary: string; prioritizedChapters: PrioritizedNCERTChapter[] } | null
+  ) => {
+    if (!progressStorageKey) return;
+    const paperKey = getPaperKey(exam);
+    let correctCount = 0;
+    let wrongCount = 0;
+    let attemptedCount = 0;
+    exam.questions.forEach((q) => {
+      const sel = answers[q.id];
+      if (sel !== undefined) {
+        attemptedCount++;
+        if (sel === q.correctOptionIndex) correctCount++;
+        else wrongCount++;
+      }
+    });
+
+    if (!submitted && attemptedCount === 0) return;
+
+    const entry: SavedExamProgress = {
+      paperKey,
+      examTitle: exam.examTitle,
+      userAnswers: answers,
+      currentQIndex: qIndex,
+      timeLeft: remainingTime,
+      isSubmitted: submitted,
+      examResult: result,
+      ncertAnalysis: analysis,
+      attemptedCount,
+      correctCount,
+      wrongCount,
+      totalQuestions: exam.questions.length,
+      lastUpdatedAt: new Date().toISOString(),
+    };
+
+    setSavedProgressMap((prev) => {
+      const next = { ...prev, [paperKey]: entry };
+      try {
+        localStorage.setItem(progressStorageKey, JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+  };
+
   // Keep screen awake while taking the exam
   const { isLocked: isExamWakeLocked } = useWakeLock({
     enabled: !!(activeExam && !isExamSubmitted),
     tag: 'exam-active-session',
   });
 
-  // Countdown timer effect for 3-hour exam
+  // Countdown timer effect for exam
   useEffect(() => {
     if (!activeExam || isExamSubmitted || timeLeft <= 0) return;
 
@@ -125,6 +213,36 @@ export const ExamMakerView: React.FC = () => {
 
     return () => clearInterval(timer);
   }, [activeExam, isExamSubmitted, timeLeft]);
+
+  // Persist progress whenever answers, question index, submission, or diagnostic analysis updates
+  useEffect(() => {
+    if (!activeExam) return;
+    persistExamProgress(
+      activeExam,
+      userAnswers,
+      currentQIndex,
+      timeLeft,
+      isExamSubmitted,
+      examResult,
+      ncertAnalysis
+    );
+  }, [activeExam, userAnswers, currentQIndex, isExamSubmitted, examResult, ncertAnalysis]);
+
+  // Periodically snapshot remaining timer every 5 seconds while an attempt is in progress
+  useEffect(() => {
+    if (!activeExam || isExamSubmitted) return;
+    if (timeLeft > 0 && timeLeft % 5 === 0) {
+      persistExamProgress(
+        activeExam,
+        userAnswers,
+        currentQIndex,
+        timeLeft,
+        isExamSubmitted,
+        examResult,
+        ncertAnalysis
+      );
+    }
+  }, [timeLeft]);
 
   if (!currentUser) return null;
 
@@ -171,16 +289,59 @@ export const ExamMakerView: React.FC = () => {
     }
   };
 
-  // Start exam execution
+  // Start a fresh exam attempt (or Attempt Again)
   const handleStartExam = (exam: MockExamPaper) => {
+    const paperKey = getPaperKey(exam);
+    if (progressStorageKey && savedProgressMap[paperKey]) {
+      setSavedProgressMap((prev) => {
+        const next = { ...prev };
+        delete next[paperKey];
+        try {
+          localStorage.setItem(progressStorageKey, JSON.stringify(next));
+        } catch {}
+        return next;
+      });
+    }
     setActiveExam(exam);
     setCurrentQIndex(0);
     setUserAnswers({});
     setIsExamSubmitted(false);
     setExamResult(null);
     setNcertAnalysis(null);
+    setAnalysisError(null);
     setSavedChapters({});
     setTimeLeft((exam.durationMinutes || 180) * 60);
+  };
+
+  // Open previous attempt in review mode (if submitted) or resume mid-test
+  const handleViewPreviousProgress = (exam: MockExamPaper, progress: SavedExamProgress) => {
+    setActiveExam(exam);
+    setUserAnswers(progress.userAnswers || {});
+    setCurrentQIndex(
+      Math.min(progress.currentQIndex || 0, Math.max(0, exam.questions.length - 1))
+    );
+    setTimeLeft(progress.timeLeft ?? (exam.durationMinutes || 180) * 60);
+    setIsExamSubmitted(Boolean(progress.isSubmitted));
+    setExamResult(progress.examResult || null);
+    setNcertAnalysis(progress.ncertAnalysis || null);
+    setAnalysisError(null);
+    setSavedChapters({});
+  };
+
+  // Save current progress before exiting active exam view
+  const handleExitActiveExam = () => {
+    if (activeExam) {
+      persistExamProgress(
+        activeExam,
+        userAnswers,
+        currentQIndex,
+        timeLeft,
+        isExamSubmitted,
+        examResult,
+        ncertAnalysis
+      );
+    }
+    setActiveExam(null);
   };
 
   // Extract NEET Paper from PDF and Store in Firebase & LocalStorage
@@ -194,7 +355,7 @@ export const ExamMakerView: React.FC = () => {
     setExtractionError(null);
 
     try {
-      const res = await fetch(getApiUrl('/api/gemini/extract-pdf-paper'), {
+      const res = await fetch('/api/gemini/extract-pdf-paper', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -207,7 +368,7 @@ export const ExamMakerView: React.FC = () => {
       });
 
       const data = await res.json();
-      if (!data.success || !data.exam) {
+      if (!res.ok || !data.success || !data.exam) {
         throw new Error(data.error || 'Failed to extract structured exam from PDF.');
       }
 
@@ -316,6 +477,7 @@ export const ExamMakerView: React.FC = () => {
   // Analyze incorrect answers and identify NCERT chapter priorities
   const analyzeIncorrectAnswers = async (exam: MockExamPaper, answers: { [qId: string]: number }) => {
     setIsAnalyzingIncorrect(true);
+    setAnalysisError(null);
     try {
       const incorrectQuestions = exam.questions
         .filter((q) => answers[q.id] !== q.correctOptionIndex)
@@ -333,7 +495,7 @@ export const ExamMakerView: React.FC = () => {
           };
         });
 
-      const res = await fetch(getApiUrl('/api/gemini/analyze-incorrect'), {
+      const res = await fetch('/api/gemini/analyze-incorrect', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -344,14 +506,16 @@ export const ExamMakerView: React.FC = () => {
       });
 
       const data = await res.json();
-      if (data.success) {
+      if (res.ok && data.success) {
         setNcertAnalysis({
           summary: data.summary,
           prioritizedChapters: data.prioritizedChapters || [],
         });
+      } else {
+        setAnalysisError(data.error || 'Unable to run AI diagnostic analysis right now.');
       }
-    } catch (err) {
-      console.error('Failed to analyze incorrect answers:', err);
+    } catch (err: any) {
+      setAnalysisError(err?.message || 'Unable to connect to the AI diagnostic service.');
     } finally {
       setIsAnalyzingIncorrect(false);
     }
@@ -446,14 +610,24 @@ export const ExamMakerView: React.FC = () => {
         </div>
 
         {activeExam && (
-          <button
-            id="btn-back-to-maker"
-            onClick={() => setActiveExam(null)}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold text-xs transition-colors shrink-0 border border-slate-200 dark:border-slate-700 cursor-pointer"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-            <span>Exit Active Exam</span>
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              id="btn-attempt-again-header"
+              onClick={() => handleStartExam(activeExam)}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs transition-colors shrink-0 shadow-2xs cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Attempt Again</span>
+            </button>
+            <button
+              id="btn-back-to-maker"
+              onClick={handleExitActiveExam}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold text-xs transition-colors shrink-0 border border-slate-200 dark:border-slate-700 cursor-pointer"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+              <span>Exit Active Exam</span>
+            </button>
+          </div>
         )}
       </div>
 
@@ -522,6 +696,9 @@ export const ExamMakerView: React.FC = () => {
             >
               <ShieldCheck className="w-4 h-4" />
               <span>Authentic NTA Mock Papers</span>
+              <span className="px-1.5 py-0.2 rounded-full bg-purple-200/30 text-[10px] font-extrabold">
+                {AUTHENTIC_NEET_MOCK_PAPERS.length}
+              </span>
             </button>
 
 
@@ -788,57 +965,103 @@ export const ExamMakerView: React.FC = () => {
 
               {/* Papers Grid */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {AUTHENTIC_NEET_MOCK_PAPERS.map((paper) => (
-                  <div 
-                    key={paper.code}
-                    className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xs hover:border-purple-300 dark:hover:border-purple-700 transition-all flex flex-col justify-between space-y-3 group"
-                  >
-                    <div className="space-y-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="px-2.5 py-0.5 rounded-full bg-purple-100 dark:bg-purple-950/80 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800 text-[10px] font-bold tracking-wider">
-                          {paper.code}
-                        </span>
-                        <div className="flex items-center gap-2 text-xs font-bold text-slate-500 dark:text-slate-400">
-                          <span className="flex items-center gap-1">
-                            <Clock className="w-3.5 h-3.5 text-purple-500" /> {paper.durationMinutes}m
+                {AUTHENTIC_NEET_MOCK_PAPERS.map((paper) => {
+                  const prevProgress = savedProgressMap[getPaperKey(paper)];
+                  const hasProgress = Boolean(
+                    prevProgress &&
+                      (prevProgress.isSubmitted ||
+                        Object.keys(prevProgress.userAnswers || {}).length > 0)
+                  );
+
+                  return (
+                    <div
+                      key={paper.code}
+                      className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xs hover:border-purple-300 dark:hover:border-purple-700 transition-all flex flex-col justify-between space-y-3 group"
+                    >
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="px-2.5 py-0.5 rounded-full bg-purple-100 dark:bg-purple-950/80 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800 text-[10px] font-bold tracking-wider">
+                            {paper.code}
                           </span>
-                          <span>•</span>
-                          <span className="flex items-center gap-1">
-                            <Award className="w-3.5 h-3.5 text-amber-500" /> {paper.totalMarks} Marks
+                          <div className="flex items-center gap-2 text-xs font-bold text-slate-500 dark:text-slate-400">
+                            <span className="flex items-center gap-1">
+                              <Clock className="w-3.5 h-3.5 text-purple-500" /> {paper.durationMinutes}m
+                            </span>
+                            <span>•</span>
+                            <span className="flex items-center gap-1">
+                              <Award className="w-3.5 h-3.5 text-amber-500" /> {paper.totalMarks} Marks
+                            </span>
+                          </div>
+                        </div>
+
+                        <h3 className="text-sm font-extrabold text-slate-900 dark:text-white group-hover:text-purple-600 dark:group-hover:text-purple-400 transition-colors leading-snug">
+                          {paper.examTitle}
+                        </h3>
+
+                        <p className="text-xs text-slate-500 dark:text-slate-400">
+                          {paper.subject}
+                        </p>
+
+                        <div className="pt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-400">
+                          <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 font-semibold">
+                            {paper.questions.length} MCQs
+                          </span>
+                          <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 font-semibold text-emerald-600 dark:text-emerald-400">
+                            +4 / -1 Marking
+                          </span>
+                          <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 font-semibold">
+                            NCERT References
                           </span>
                         </div>
+
+                        {hasProgress && prevProgress && (
+                          <div className="mt-2 p-2.5 rounded-xl bg-indigo-50/80 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-800/80 text-[11px] flex items-center justify-between gap-2">
+                            {prevProgress.isSubmitted && prevProgress.examResult ? (
+                              <span className="font-bold text-indigo-900 dark:text-indigo-200">
+                                Completed • {prevProgress.examResult.score}/{prevProgress.examResult.totalMarks} Marks ({prevProgress.examResult.percentage}%) • {prevProgress.correctCount}✓ / {prevProgress.wrongCount}✗
+                              </span>
+                            ) : (
+                              <span className="font-bold text-amber-800 dark:text-amber-300">
+                                In Progress • {prevProgress.attemptedCount}/{paper.questions.length} Attempted • {formatTime(prevProgress.timeLeft)} left
+                              </span>
+                            )}
+                          </div>
+                        )}
                       </div>
 
-                      <h3 className="text-sm font-extrabold text-slate-900 dark:text-white group-hover:text-purple-600 dark:group-hover:text-purple-400 transition-colors leading-snug">
-                        {paper.examTitle}
-                      </h3>
-
-                      <p className="text-xs text-slate-500 dark:text-slate-400">
-                        {paper.subject}
-                      </p>
-
-                      <div className="pt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-400">
-                        <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 font-semibold">
-                          {paper.questions.length} MCQs
-                        </span>
-                        <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 font-semibold text-emerald-600 dark:text-emerald-400">
-                          +4 / -1 Marking
-                        </span>
-                        <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 font-semibold">
-                          NCERT References
-                        </span>
-                      </div>
+                      {hasProgress && prevProgress ? (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-2">
+                          <button
+                            onClick={() => handleViewPreviousProgress(paper, prevProgress)}
+                            className="py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs transition-all shadow-2xs flex items-center justify-center gap-1.5 cursor-pointer"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                            <span>See Previous Progress</span>
+                          </button>
+                          <button
+                            onClick={() => handleStartExam(paper)}
+                            className="py-2.5 px-3 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs transition-all shadow-2xs flex items-center justify-center gap-1.5 cursor-pointer"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            <span>Attempt Again</span>
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          onClick={() => handleStartExam(paper)}
+                          className="w-full py-2.5 rounded-xl bg-purple-600 hover:bg-purple-700 dark:bg-purple-600 dark:hover:bg-purple-500 text-white font-bold text-xs transition-all shadow-2xs flex items-center justify-center gap-2 cursor-pointer mt-2"
+                        >
+                          <Play className="w-4 h-4 fill-white text-white" />
+                          <span>
+                            {paper.questions.length >= 180
+                              ? 'Attempt 3-Hour Paper'
+                              : `Attempt Test (${paper.questions.length} Qs • ${paper.durationMinutes}m)`}
+                          </span>
+                        </button>
+                      )}
                     </div>
-
-                    <button
-                      onClick={() => handleStartExam(paper)}
-                      className="w-full py-2.5 rounded-xl bg-purple-600 hover:bg-purple-700 dark:bg-purple-600 dark:hover:bg-purple-500 text-white font-bold text-xs transition-all shadow-2xs flex items-center justify-center gap-2 cursor-pointer mt-2"
-                    >
-                      <Play className="w-4 h-4 fill-white text-white" />
-                      <span>Attempt 3-Hour Paper</span>
-                    </button>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}
@@ -878,55 +1101,114 @@ export const ExamMakerView: React.FC = () => {
                 </div>
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  {customExamPapers.map((paper, pIdx) => (
-                    <div
-                      key={paper.code || paper.id || `custom-p-${pIdx}`}
-                      className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xs hover:border-purple-300 dark:hover:border-purple-700 transition-all flex flex-col justify-between space-y-3"
-                    >
-                      <div className="space-y-2">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="px-2.5 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950/80 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 text-[10px] font-bold">
-                            {paper.code || 'CUSTOM-PAPER'}
-                          </span>
-                          <button
-                            onClick={() => deleteCustomExamPaper(paper.code || paper.id || '')}
-                            title="Delete exam paper"
-                            className="p-1 text-slate-400 hover:text-rose-600 transition-colors cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
+                  {customExamPapers.map((paper, pIdx) => {
+                    const paperKey = getPaperKey(paper);
+                    const prevProgress = savedProgressMap[paperKey];
+                    const hasProgress = Boolean(
+                      prevProgress &&
+                        (prevProgress.isSubmitted ||
+                          Object.keys(prevProgress.userAnswers || {}).length > 0)
+                    );
 
-                        <h3 className="text-sm font-extrabold text-slate-900 dark:text-white leading-snug">
-                          {paper.examTitle}
-                        </h3>
-
-                        <p className="text-xs text-slate-500 dark:text-slate-400">
-                          {paper.subject} • {paper.sourcePdfName ? `Extracted from: ${paper.sourcePdfName}` : 'Custom NEET Test'}
-                        </p>
-
-                        <div className="pt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-400">
-                          <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 font-semibold">
-                            {paper.questions.length} Questions
-                          </span>
-                          <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 font-semibold flex items-center gap-1">
-                            <Clock className="w-3 h-3 text-purple-500" /> {paper.durationMinutes || 180}m
-                          </span>
-                          <span className="px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 font-semibold">
-                            {paper.totalMarks} Marks
-                          </span>
-                        </div>
-                      </div>
-
-                      <button
-                        onClick={() => handleStartExam(paper)}
-                        className="w-full py-2.5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs transition-all shadow-2xs flex items-center justify-center gap-2 cursor-pointer mt-2"
+                    return (
+                      <div
+                        key={paper.code || paper.id || `custom-p-${pIdx}`}
+                        className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xs hover:border-purple-300 dark:hover:border-purple-700 transition-all flex flex-col justify-between space-y-3"
                       >
-                        <Play className="w-4 h-4 fill-white text-white" />
-                        <span>Start 3-Hour Exam Paper</span>
-                      </button>
-                    </div>
-                  ))}
+                        <div className="space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="px-2.5 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950/80 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 text-[10px] font-bold">
+                              {paper.code || 'CUSTOM-PAPER'}
+                            </span>
+                            <button
+                              onClick={() => {
+                                if (progressStorageKey && savedProgressMap[paperKey]) {
+                                  setSavedProgressMap((prev) => {
+                                    const next = { ...prev };
+                                    delete next[paperKey];
+                                    try {
+                                      localStorage.setItem(progressStorageKey, JSON.stringify(next));
+                                    } catch {}
+                                    return next;
+                                  });
+                                }
+                                deleteCustomExamPaper(paper.code || paper.id || '');
+                              }}
+                              title="Delete exam paper"
+                              className="p-1 text-slate-400 hover:text-rose-600 transition-colors cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+
+                          <h3 className="text-sm font-extrabold text-slate-900 dark:text-white leading-snug">
+                            {paper.examTitle}
+                          </h3>
+
+                          <p className="text-xs text-slate-500 dark:text-slate-400">
+                            {paper.subject} • {paper.sourcePdfName ? `Extracted from: ${paper.sourcePdfName}` : 'Custom NEET Test'}
+                          </p>
+
+                          <div className="pt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-400">
+                            <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 font-semibold">
+                              {paper.questions.length} Questions
+                            </span>
+                            <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 font-semibold flex items-center gap-1">
+                              <Clock className="w-3 h-3 text-purple-500" /> {paper.durationMinutes || 180}m
+                            </span>
+                            <span className="px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 font-semibold">
+                              {paper.totalMarks} Marks
+                            </span>
+                          </div>
+
+                          {hasProgress && prevProgress && (
+                            <div className="mt-2 p-2.5 rounded-xl bg-indigo-50/80 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-800/80 text-[11px] flex items-center justify-between gap-2">
+                              {prevProgress.isSubmitted && prevProgress.examResult ? (
+                                <span className="font-bold text-indigo-900 dark:text-indigo-200">
+                                  Completed • {prevProgress.examResult.score}/{prevProgress.examResult.totalMarks} Marks ({prevProgress.examResult.percentage}%) • {prevProgress.correctCount}✓ / {prevProgress.wrongCount}✗
+                                </span>
+                              ) : (
+                                <span className="font-bold text-amber-800 dark:text-amber-300">
+                                  In Progress • {prevProgress.attemptedCount}/{paper.questions.length} Attempted • {formatTime(prevProgress.timeLeft)} left
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </div>
+
+                        {hasProgress && prevProgress ? (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-2">
+                            <button
+                              onClick={() => handleViewPreviousProgress(paper, prevProgress)}
+                              className="py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs transition-all shadow-2xs flex items-center justify-center gap-1.5 cursor-pointer"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                              <span>See Previous Progress</span>
+                            </button>
+                            <button
+                              onClick={() => handleStartExam(paper)}
+                              className="py-2.5 px-3 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs transition-all shadow-2xs flex items-center justify-center gap-1.5 cursor-pointer"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                              <span>Attempt Again</span>
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            onClick={() => handleStartExam(paper)}
+                            className="w-full py-2.5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs transition-all shadow-2xs flex items-center justify-center gap-2 cursor-pointer mt-2"
+                          >
+                            <Play className="w-4 h-4 fill-white text-white" />
+                            <span>
+                              {paper.questions.length >= 180
+                                ? 'Start 3-Hour Exam Paper'
+                                : `Start Test (${paper.questions.length} Qs • ${paper.durationMinutes || 45}m)`}
+                            </span>
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -957,7 +1239,9 @@ export const ExamMakerView: React.FC = () => {
                     <div id="timer-box" className="p-3 rounded-2xl bg-slate-950 dark:bg-slate-800 text-white flex items-center gap-3 shrink-0 border border-slate-800 shadow-sm">
                       <Clock className="w-5 h-5 text-amber-400 animate-pulse" />
                       <div>
-                        <span className="block text-[10px] text-slate-400 font-semibold uppercase">3-Hour Exam Timer</span>
+                        <span className="block text-[10px] text-slate-400 font-semibold uppercase">
+                          {activeExam.durationMinutes === 180 ? '3-Hour Exam Timer' : `${activeExam.durationMinutes}-Min Exam Timer`}
+                        </span>
                         <span className="text-base font-black text-white tracking-widest">{formatTime(timeLeft)}</span>
                       </div>
                     </div>
@@ -1061,19 +1345,66 @@ export const ExamMakerView: React.FC = () => {
                     </span>
                   </div>
 
-                  <div className="space-y-3">
-                    <p className="text-base font-bold text-slate-900 dark:text-white leading-relaxed">
+                  <div className="space-y-4">
+                    <p className="text-base font-bold text-slate-900 dark:text-white leading-relaxed whitespace-pre-line">
                       {(() => {
                         if (!currentQ.questionText) return '';
                         let str = currentQ.questionText.trim();
-                        str = str.replace(/^\[[^\]]+\]\s*/, '');
-                        if (str.includes(':')) {
-                          const after = str.substring(str.indexOf(':') + 1).trim();
-                          if (after.length > 0) str = after;
-                        }
-                        return str.replace(/^(Question\s*\d+|Q\d+|Q\.\d+)\s*[:.-]?\s*/i, '').trim();
+                        str = str.replace(/^\[[^\]]+\]\s*[:.-]?\s*/, '');
+                        return str.replace(/^(?:Question\s*\d+|Q\.?\s*\d+)\s*[:.-]?\s*/i, '').trim();
                       })()}
                     </p>
+
+                    {currentQ.imageUrl && (
+                      <div className="p-3 rounded-2xl bg-white border border-slate-200 dark:border-slate-700 inline-block max-w-full shadow-2xs">
+                        <img
+                          src={currentQ.imageUrl}
+                          alt={currentQ.imageAlt || `Diagram for Question ${currentQ.qNumber}`}
+                          className="max-h-72 w-auto object-contain mx-auto rounded-lg"
+                        />
+                      </div>
+                    )}
+
+                    {currentQ.boxItems && currentQ.boxItems.length > 0 && (
+                      <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/70 border-2 border-slate-300 dark:border-slate-600 text-sm font-semibold text-slate-800 dark:text-slate-100">
+                        {currentQ.boxItems.join(', ')}
+                      </div>
+                    )}
+
+                    {currentQ.matchTable && (
+                      <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-700">
+                        <table className="w-full text-xs sm:text-sm text-left border-collapse">
+                          <thead>
+                            <tr className="bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-100">
+                              <th colSpan={2} className="px-3 py-2 font-extrabold border-b border-r border-slate-200 dark:border-slate-700">
+                                {currentQ.matchTable.leftTitle}
+                              </th>
+                              <th colSpan={2} className="px-3 py-2 font-extrabold border-b border-slate-200 dark:border-slate-700">
+                                {currentQ.matchTable.rightTitle}
+                              </th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-200 dark:divide-slate-700 bg-white dark:bg-slate-900">
+                            {currentQ.matchTable.rows.map((row, rIdx) => (
+                              <tr key={rIdx}>
+                                <td className="px-3 py-2 font-bold text-purple-700 dark:text-purple-300 border-r border-slate-200 dark:border-slate-700 w-10">
+                                  {row.leftCode}
+                                </td>
+                                <td className="px-3 py-2 font-medium text-slate-800 dark:text-slate-200 border-r border-slate-200 dark:border-slate-700">
+                                  {row.leftText}
+                                </td>
+                                <td className="px-3 py-2 font-bold text-purple-700 dark:text-purple-300 border-r border-slate-200 dark:border-slate-700 w-10">
+                                  {row.rightCode}
+                                </td>
+                                <td className="px-3 py-2 font-medium text-slate-800 dark:text-slate-200">
+                                  {row.rightText}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
                     
                     {currentQ.codeSnippet && (
                       <pre className="p-4 rounded-2xl bg-slate-950 text-emerald-400 text-xs font-mono overflow-x-auto border border-slate-800">
@@ -1225,6 +1556,17 @@ export const ExamMakerView: React.FC = () => {
                     <p className="text-xs text-purple-700 dark:text-purple-400">
                       Extracting chapter page numbers, high-yield diagrams, and recommended revision steps.
                     </p>
+                  </div>
+                )}
+
+                {/* Error State */}
+                {!isAnalyzingIncorrect && analysisError && (
+                  <div className="p-4 rounded-2xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-xs text-rose-800 dark:text-rose-200 flex items-start gap-2.5">
+                    <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                    <div className="space-y-1">
+                      <p className="font-bold">AI Diagnostic Analysis Unavailable</p>
+                      <p>{analysisError}</p>
+                    </div>
                   </div>
                 )}
 
@@ -1438,8 +1780,16 @@ export const ExamMakerView: React.FC = () => {
                 </div>
 
                 <div className="p-3 rounded-xl bg-white/10 text-[11px] text-purple-100 leading-relaxed text-center font-medium">
-                  🎉 Excellent work! You earned <strong>+200 XP</strong> for completing this 3-Hour NEET exam simulation.
+                  🎉 Excellent work! You earned <strong>+200 XP</strong> for completing this NEET exam simulation.
                 </div>
+
+                <button
+                  onClick={() => handleStartExam(activeExam)}
+                  className="w-full py-2.5 rounded-xl bg-white/15 hover:bg-white/25 text-white font-bold text-xs transition-all flex items-center justify-center gap-2 border border-white/20 cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Attempt Again</span>
+                </button>
               </div>
             )}
 
@@ -1485,6 +1835,16 @@ export const ExamMakerView: React.FC = () => {
                   );
                 })}
               </div>
+
+              {!isExamSubmitted && (
+                <button
+                  onClick={handleFinishExam}
+                  className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs transition-all shadow-2xs flex items-center justify-center gap-1.5 cursor-pointer mt-2"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>Submit Exam Paper</span>
+                </button>
+              )}
             </div>
 
           </div>

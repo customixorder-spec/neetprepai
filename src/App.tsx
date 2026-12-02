@@ -1,5 +1,6 @@
 import React from 'react';
 import { AuthProvider, useAuth } from './context/AuthContext';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { Header } from './components/Header';
 import { PomodoroWidget } from './components/PomodoroWidget';
 import { LoginView } from './views/LoginView';
@@ -51,8 +52,10 @@ const MainAppRouter: React.FC = () => {
 
 export default function App() {
   return (
-    <AuthProvider>
-      <MainAppRouter />
-    </AuthProvider>
+    <ErrorBoundary>
+      <AuthProvider>
+        <MainAppRouter />
+      </AuthProvider>
+    </ErrorBoundary>
   );
 }

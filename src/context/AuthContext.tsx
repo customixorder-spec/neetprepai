@@ -1,8 +1,9 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
 import { UserProfile, UserRole, MCQPracticeSet, StudyScheduleData, StudentRecord, CohortAnalytics, UploadedPdfRecord, MockExamPaper, ExamQuestion } from '../types';
-import { INITIAL_STUDENT_USER, INITIAL_OWNER_USER, MOCK_PRACTICE_SETS, INITIAL_SCHEDULE, MOCK_STUDENTS_LIST, MOCK_COHORT_ANALYTICS, INITIAL_DEFAULT_PDFS } from '../mockData';
-import { getFirebaseAuth, firebaseConfig } from '../lib/firebase';
-import { signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, GoogleAuthProvider, signInWithPopup } from 'firebase/auth';
+import { INITIAL_STUDENT_USER, MOCK_PRACTICE_SETS, INITIAL_SCHEDULE, MOCK_STUDENTS_LIST, MOCK_COHORT_ANALYTICS, INITIAL_DEFAULT_PDFS } from '../mockData';
+import { NBT_TEST_02_BREATHING_PAPER } from '../data/nbtTest02Breathing';
+import { getFirebaseAuth, firebaseConfig, isFirebaseConfigured } from '../lib/firebase';
+import { signOut, GoogleAuthProvider, signInWithPopup, onAuthStateChanged } from 'firebase/auth';
 import { 
   saveUserProfileToFirestore, 
   fetchUserProfileFromFirestore, 
@@ -18,19 +19,11 @@ import {
   deleteCustomExamPaperFromFirestore
 } from '../lib/firestore';
 import { wakeLockManager } from '../lib/wakeLock';
-import { getApiUrl } from '../lib/api';
 
 interface AuthContextType {
   currentUser: UserProfile | null;
   isLoggedIn: boolean;
-  sendOtp: (email: string) => Promise<{ success: boolean; otpCode?: string; sentViaEmail?: boolean; message?: string; error?: string }>;
-  verifyOtp: (email: string, otp: string) => Promise<{ success: boolean; message?: string; error?: string }>;
-  loginWithEmailAndPassword: (email: string, password: string) => Promise<{ success: boolean; error?: string }>;
-  registerWithEmailAndPassword: (name: string, email: string, password: string) => Promise<{ success: boolean; error?: string }>;
-  resetPasswordWithOtp: (email: string, otp: string, newPassword: string) => Promise<{ success: boolean; message?: string; error?: string }>;
   loginWithGoogle: () => Promise<{ success: boolean; isCancelled?: boolean; error?: string }>;
-  loginAsStudent: () => void;
-  loginAsOwner: () => void;
   logout: () => void;
   practiceSets: MCQPracticeSet[];
   addPracticeSet: (set: MCQPracticeSet) => void;
@@ -165,12 +158,41 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   });
 
+  const BUILTIN_STORED_PAPERS: MockExamPaper[] = [NBT_TEST_02_BREATHING_PAPER];
+
+  const getDeletedBuiltinPaperKeys = (): Set<string> => {
+    try {
+      const raw = localStorage.getItem('neet_deleted_builtin_custom_papers');
+      const arr: string[] = raw ? JSON.parse(raw) : [];
+      return new Set(arr.filter(Boolean));
+    } catch {
+      return new Set();
+    }
+  };
+
+  const mergeWithBuiltinStoredPapers = (papers: MockExamPaper[]): MockExamPaper[] => {
+    const deletedKeys = getDeletedBuiltinPaperKeys();
+    const map = new Map<string, MockExamPaper>();
+    papers.forEach((p) => {
+      const key = p.code || p.id || '';
+      if (key) map.set(key, p);
+    });
+    BUILTIN_STORED_PAPERS.forEach((bp) => {
+      const key = bp.code || bp.id || '';
+      if (key && !deletedKeys.has(key) && !(bp.id && deletedKeys.has(bp.id)) && !map.has(key)) {
+        map.set(key, bp);
+      }
+    });
+    return Array.from(map.values());
+  };
+
   const [customExamPapers, setCustomExamPapers] = useState<MockExamPaper[]>(() => {
     try {
       const saved = localStorage.getItem('neet_custom_exam_papers');
-      return saved ? JSON.parse(saved) : [];
+      const parsed: MockExamPaper[] = saved ? JSON.parse(saved) : [];
+      return mergeWithBuiltinStoredPapers(parsed);
     } catch {
-      return [];
+      return mergeWithBuiltinStoredPapers([]);
     }
   });
 
@@ -196,6 +218,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [activeView, setActiveView] = useState<string>('dashboard');
   const [selectedPracticeSet, setSelectedPracticeSet] = useState<MCQPracticeSet | null>(null);
   const [streakBanner, setStreakBanner] = useState<string | null>(null);
+  const [isAuthReady, setIsAuthReady] = useState<boolean>(() => !isFirebaseConfigured);
 
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     try {
@@ -330,28 +353,68 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }));
   };
 
+  // Track Firebase Auth session readiness
+  useEffect(() => {
+    const auth = getFirebaseAuth();
+    if (!auth) {
+      setIsAuthReady(true);
+      return;
+    }
+    const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
+      if (fbUser) {
+        const userEmail = (fbUser.email || '').trim().toLowerCase();
+        setCurrentUser((prev) => {
+          if (prev && prev.id === fbUser.uid) return prev;
+          const isOwner = userEmail === 'vaibhavvarshney.in@gmail.com';
+          return {
+            id: fbUser.uid,
+            name: fbUser.displayName || prev?.name || userEmail.split('@')[0] || 'NEET Aspirant',
+            email: userEmail,
+            role: prev?.role || (isOwner ? 'owner' : 'student'),
+            avatar: fbUser.photoURL || prev?.avatar || `https://api.dicebear.com/7.x/avataaars/svg?seed=${encodeURIComponent(userEmail)}`,
+            enrolledSubjects: prev?.enrolledSubjects || ['NEET Physics', 'NEET Chemistry', 'NEET Botany', 'NEET Zoology'],
+            targetExams: prev?.targetExams || [{ name: 'NEET UG Official Entrance Exam', date: 'May 03', daysLeft: 42 }],
+            studyStreak: prev?.studyStreak ?? 0,
+            overallAccuracy: prev?.overallAccuracy ?? 0,
+            totalQuestionsSolved: prev?.totalQuestionsSolved ?? 0,
+            studyHoursThisWeek: prev?.studyHoursThisWeek ?? 0,
+            studyTimeTodaySeconds: prev?.studyTimeTodaySeconds ?? 0,
+            lastStreakDate: prev?.lastStreakDate,
+          };
+        });
+      } else {
+        setCurrentUser(null);
+      }
+      setIsAuthReady(true);
+    });
+    return () => unsubscribe();
+  }, []);
+
   // Save currentUser to localStorage & sync to Firestore on change
   useEffect(() => {
     if (currentUser) {
       localStorage.setItem('neet_user', JSON.stringify(currentUser));
-      saveUserProfileToFirestore(currentUser);
+      if (isAuthReady) {
+        saveUserProfileToFirestore(currentUser).catch((err) => {
+          console.warn('Firestore profile sync note:', err);
+        });
+      }
     } else {
       localStorage.removeItem('neet_user');
     }
-  }, [currentUser]);
+  }, [currentUser, isAuthReady]);
 
-  // Subscribe to realtime updates from Firestore for student directory
+  // Subscribe to realtime updates from Firestore for student directory (Owner only)
   useEffect(() => {
+    if (!isAuthReady || !currentUser || currentUser.role !== 'owner') return;
     const unsubscribe = subscribeToStudentsFromFirestore((firestoreStudents) => {
       setStudentsList((prev) => {
         const merged = mergeAccountsIntoStudentsList(getStoredAccounts(), prev);
         const map = new Map<string, StudentRecord>();
-        
-        // Local merged students
+
         merged.forEach((s) => map.set(s.email.toLowerCase(), s));
-        // Overlay with live Firestore records
         firestoreStudents.forEach((fs) => map.set(fs.email.toLowerCase(), fs));
-        
+
         const deletedKeys = getDeletedStudentKeys();
         return Array.from(map.values()).filter(
           (s) => !deletedKeys.has(s.id.toLowerCase()) && !deletedKeys.has(s.email.toLowerCase())
@@ -360,7 +423,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     });
 
     return () => unsubscribe();
-  }, []);
+  }, [isAuthReady, currentUser?.id, currentUser?.role]);
 
   // Sync user-isolated practice sets whenever currentUser changes
   useEffect(() => {
@@ -386,7 +449,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setPracticeSets([]);
     }
 
-    // Subscribe to live Firestore practice sets for this specific user
+    if (!isAuthReady) return;
+
     const unsubscribe = subscribeToUserPracticeSets(currentUser.id, (firestoreSets) => {
       if (firestoreSets && firestoreSets.length > 0) {
         const uniqueSetsMap = new Map<string, MCQPracticeSet>();
@@ -400,13 +464,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     });
 
     return () => unsubscribe();
-  }, [currentUser?.id]);
+  }, [isAuthReady, currentUser?.id]);
 
-  // Subscribe to central uploaded PDFs for Owner inspection
+  // Subscribe to uploaded PDFs when authenticated
   useEffect(() => {
-    const unsubscribe = subscribeToUploadedPdfsFromFirestore((firestorePdfs) => {
-      const existingIds = new Set(firestorePdfs.map(p => p.id));
-      const missingDefaults = INITIAL_DEFAULT_PDFS.filter(p => !existingIds.has(p.id));
+    if (!isAuthReady || !currentUser) return;
+    const isOwner = currentUser.role === 'owner';
+    const unsubscribe = subscribeToUploadedPdfsFromFirestore(currentUser.id, isOwner, (firestorePdfs) => {
+      const existingIds = new Set(firestorePdfs.map((p) => p.id));
+      const missingDefaults = INITIAL_DEFAULT_PDFS.filter((p) => !existingIds.has(p.id));
       const mergedPdfs = [...firestorePdfs, ...missingDefaults];
       setUploadedPdfs(mergedPdfs);
       try {
@@ -414,17 +480,21 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       } catch (e) {}
     });
     return () => unsubscribe();
-  }, []);
+  }, [isAuthReady, currentUser?.id, currentUser?.role]);
 
-  // Subscribe to live Firestore Custom Exam Papers
+  // Subscribe to live Firestore Custom Exam Papers when authenticated
   useEffect(() => {
-    const unsubscribe = subscribeToCustomExamPapers((firestorePapers) => {
+    if (!isAuthReady || !currentUser) return;
+    const isOwner = currentUser.role === 'owner';
+    const unsubscribe = subscribeToCustomExamPapers(currentUser.id, isOwner, (firestorePapers) => {
       if (firestorePapers && firestorePapers.length > 0) {
         setCustomExamPapers((prev) => {
           const map = new Map<string, MockExamPaper>();
-          prev.forEach(p => map.set(p.code || p.id || '', p));
-          firestorePapers.forEach(p => map.set(p.code || p.id || '', p));
-          const merged = Array.from(map.values()).filter(p => (p.code || p.id));
+          prev.forEach((p) => map.set(p.code || p.id || '', p));
+          firestorePapers.forEach((p) => map.set(p.code || p.id || '', p));
+          const merged = mergeWithBuiltinStoredPapers(
+            Array.from(map.values()).filter((p) => p.code || p.id)
+          );
           try {
             localStorage.setItem('neet_custom_exam_papers', JSON.stringify(merged));
           } catch (e) {}
@@ -433,7 +503,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
     });
     return () => unsubscribe();
-  }, []);
+  }, [isAuthReady, currentUser?.id, currentUser?.role]);
 
   useEffect(() => {
     localStorage.setItem('neet_schedule', JSON.stringify(schedule));
@@ -494,141 +564,51 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     localStorage.setItem('neet_analytics', JSON.stringify(cohortAnalytics));
   }, [cohortAnalytics]);
 
-  const sendOtp = async (email: string): Promise<{ success: boolean; otpCode?: string; sentViaEmail?: boolean; message?: string; error?: string }> => {
-    const cleanEmail = email.trim().toLowerCase();
-    if (!cleanEmail) {
-      return { success: false, error: 'Please enter your email address.' };
-    }
-    if (!cleanEmail.endsWith('@gmail.com')) {
-      return { success: false, error: 'Only @gmail.com email addresses are allowed.' };
-    }
-
-    try {
-      const response = await fetch(getApiUrl('/api/auth/send-otp'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: cleanEmail }),
-      });
-      const data = await response.json();
-      if (!response.ok || !data.success) {
-        // Fallback local code if backend returned error
-        const fallbackCode = Math.floor(100000 + Math.random() * 900000).toString();
-        try {
-          localStorage.setItem(`neet_otp_${cleanEmail}`, JSON.stringify({ code: fallbackCode, expiresAt: Date.now() + 300000 }));
-        } catch (e) {}
-        return {
-          success: true,
-          otpCode: fallbackCode,
-          sentViaEmail: false,
-          message: `OTP code generated for ${cleanEmail}.`
-        };
-      }
-
-      if (data.otpCode) {
-        try {
-          localStorage.setItem(`neet_otp_${cleanEmail}`, JSON.stringify({ code: data.otpCode, expiresAt: Date.now() + 300000 }));
-        } catch (e) {}
-      }
-
-      return { success: true, otpCode: data.otpCode, sentViaEmail: data.sentViaEmail, message: data.message };
-    } catch (err: any) {
-      // Fallback local OTP generation if offline or API route unavailable
-      const fallbackCode = Math.floor(100000 + Math.random() * 900000).toString();
-      try {
-        localStorage.setItem(`neet_otp_${cleanEmail}`, JSON.stringify({ code: fallbackCode, expiresAt: Date.now() + 300000 }));
-      } catch (e) {}
-      return {
-        success: true,
-        otpCode: fallbackCode,
-        sentViaEmail: false,
-        message: `OTP code generated for ${cleanEmail}.`
-      };
-    }
-  };
-
-  const verifyOtp = async (email: string, otp: string): Promise<{ success: boolean; message?: string; error?: string }> => {
-    const cleanEmail = email.trim().toLowerCase();
-    const cleanOtp = otp.trim();
-
-    if (!cleanEmail || !cleanOtp) {
-      return { success: false, error: 'Email and 6-digit OTP code are required.' };
-    }
-
-    // Helper to check local storage
-    const checkLocalOtp = (): boolean => {
-      try {
-        const stored = localStorage.getItem(`neet_otp_${cleanEmail}`);
-        if (stored) {
-          const parsed = JSON.parse(stored);
-          if (Date.now() <= parsed.expiresAt && parsed.code === cleanOtp) {
-            localStorage.removeItem(`neet_otp_${cleanEmail}`);
-            return true;
-          }
-        }
-      } catch (e) {}
-      return false;
-    };
-
-    try {
-      const response = await fetch(getApiUrl('/api/auth/verify-otp'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: cleanEmail, otp: cleanOtp }),
-      });
-      const data = await response.json();
-      if (response.ok && data.success) {
-        try {
-          localStorage.removeItem(`neet_otp_${cleanEmail}`);
-        } catch (e) {}
-        return { success: true, message: data.message || 'Email verified successfully!' };
-      }
-
-      // Check local backup fallback if backend rejected
-      if (checkLocalOtp()) {
-        return { success: true, message: 'Email verified successfully!' };
-      }
-
-      return { success: false, error: data.error || 'Invalid 6-digit OTP code entered. Please check and try again.' };
-    } catch (err: any) {
-      if (checkLocalOtp()) {
-        return { success: true, message: 'Email verified successfully!' };
-      }
-      return { success: false, error: 'OTP verification failed. Please try again.' };
-    }
-  };
-
   const loginWithGoogle = async (): Promise<{ success: boolean; isCancelled?: boolean; error?: string }> => {
     try {
       const auth = getFirebaseAuth();
+      if (!auth) {
+        return {
+          success: false,
+          error: 'Google Sign-In is not configured yet. Please add your Firebase Web Config to firebase-applet-config.json and enable the Google provider in Firebase Authentication.'
+        };
+      }
       const provider = new GoogleAuthProvider();
       provider.setCustomParameters({ prompt: 'select_account' });
       const result = await signInWithPopup(auth, provider);
       const user = result.user;
 
-      if (user.email && !user.email.toLowerCase().endsWith('@gmail.com')) {
-        return { success: false, error: 'Only @gmail.com email addresses are allowed.' };
+      const userEmail = (user.email || '').trim().toLowerCase();
+      if (!userEmail) {
+        return { success: false, error: 'Could not retrieve email address from your Google account.' };
       }
 
-      const isOwner = user.email === 'vaibhavvarshney.in@gmail.com' || (user.email && user.email.includes('admin'));
-      const newProfile: UserProfile = {
+      const existingProfile = await fetchUserProfileFromFirestore(userEmail, user.uid);
+      const isOwner =
+        existingProfile?.role === 'owner' ||
+        userEmail === 'vaibhavvarshney.in@gmail.com';
+
+      const profileToUse: UserProfile = {
         id: user.uid,
-        name: user.displayName || user.email?.split('@')[0] || 'NEET Aspirant',
-        email: user.email || '',
+        name: user.displayName || existingProfile?.name || userEmail.split('@')[0] || 'NEET Aspirant',
+        email: userEmail,
         role: isOwner ? 'owner' : 'student',
-        avatar: user.photoURL || `https://api.dicebear.com/7.x/avataaars/svg?seed=${encodeURIComponent(user.email || 'user')}`,
-        enrolledSubjects: ['NEET Physics', 'NEET Chemistry', 'NEET Botany', 'NEET Zoology'],
-        targetExams: [
+        avatar: user.photoURL || existingProfile?.avatar || `https://api.dicebear.com/7.x/avataaars/svg?seed=${encodeURIComponent(userEmail)}`,
+        enrolledSubjects: existingProfile?.enrolledSubjects || ['NEET Physics', 'NEET Chemistry', 'NEET Botany', 'NEET Zoology'],
+        targetExams: existingProfile?.targetExams || [
           { name: 'NEET UG Official Entrance Exam', date: 'May 03', daysLeft: 42 }
         ],
-        studyStreak: 0,
-        overallAccuracy: 0,
-        totalQuestionsSolved: 0,
-        studyHoursThisWeek: 0
+        studyStreak: existingProfile?.studyStreak ?? 0,
+        overallAccuracy: existingProfile?.overallAccuracy ?? 0,
+        totalQuestionsSolved: existingProfile?.totalQuestionsSolved ?? 0,
+        studyHoursThisWeek: existingProfile?.studyHoursThisWeek ?? 0,
+        studyTimeTodaySeconds: existingProfile?.studyTimeTodaySeconds ?? 0,
+        lastStreakDate: existingProfile?.lastStreakDate,
       };
 
-      await saveUserProfileToFirestore(newProfile);
-      syncProfileToStudentsList(newProfile);
-      setCurrentUser(newProfile);
+      await saveUserProfileToFirestore(profileToUse);
+      syncProfileToStudentsList(profileToUse);
+      setCurrentUser(profileToUse);
       setActiveView(isOwner ? 'owner' : 'dashboard');
       return { success: true };
     } catch (err: any) {
@@ -647,269 +627,40 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       console.warn('Google Auth note:', errorCode, errorMessage);
 
-      let userFriendlyError = 'Google Sign-In failed. Please try again or sign in using email OTP.';
+      let userFriendlyError = `Google Sign-In failed${errorCode ? ` (${errorCode})` : ''}. Please try again.`;
       if (errorCode === 'auth/popup-blocked' || errorMessage.includes('popup-blocked')) {
         userFriendlyError = 'The Google Sign-In pop-up was blocked by your browser. Please allow pop-ups for this site.';
       } else if (errorCode === 'auth/unauthorized-domain' || errorMessage.includes('unauthorized-domain')) {
-        userFriendlyError = 'This domain is not yet added to Firebase OAuth authorized domains. You can sign in instantly using email OTP.';
+        userFriendlyError = 'This domain is not added to Firebase Authentication > Settings > Authorized domains.';
       } else if (errorCode === 'auth/network-request-failed' || errorMessage.includes('network-request-failed')) {
         userFriendlyError = 'Network connection issue during Google Sign-In. Please check your connection and try again.';
       } else if (errorCode === 'auth/account-exists-with-different-credential') {
-        userFriendlyError = 'An account already exists with this email using a different sign-in method. Please use email OTP.';
+        userFriendlyError = 'An account already exists with this email using a different sign-in method.';
       } else if (errorCode === 'auth/operation-not-allowed') {
-        userFriendlyError = 'Google Sign-In is not enabled in Firebase Console. Please sign in with email OTP.';
+        userFriendlyError = 'Google Sign-In is not enabled in your Firebase Authentication Console.';
+      } else if (
+        errorCode === 'auth/invalid-api-key' ||
+        errorMessage.includes('api-key-not-valid') ||
+        errorMessage.includes('API_KEY_INVALID')
+      ) {
+        userFriendlyError = 'The Firebase API key in your configuration is invalid. Please update firebase-applet-config.json with a valid Firebase Web Config.';
+      } else if (errorCode === 'auth/configuration-not-found') {
+        userFriendlyError = 'Firebase Authentication is not configured for this project. Enable Authentication and the Google provider in Firebase Console.';
+      } else if (errorCode === 'auth/auth-domain-config-required') {
+        userFriendlyError = 'Firebase authDomain is missing in firebase-applet-config.json.';
+      } else if (errorCode === 'auth/internal-error') {
+        userFriendlyError = 'Firebase Auth encountered an internal error. Verify your Firebase config, authorized domains, and third-party cookie settings.';
       }
 
       return { success: false, error: userFriendlyError };
     }
   };
 
-  const loginWithEmailAndPassword = async (email: string, password: string): Promise<{ success: boolean; error?: string }> => {
-    const cleanEmail = email.trim().toLowerCase();
-    if (!cleanEmail) {
-      return { success: false, error: 'Please enter your email address.' };
-    }
-    if (!password) {
-      return { success: false, error: 'Please enter your password.' };
-    }
-
-    // Verify email ends with @gmail.com
-    if (!cleanEmail.endsWith('@gmail.com')) {
-      return { success: false, error: 'Only @gmail.com email addresses are allowed.' };
-    }
-
-    let fbUserUid: string | null = null;
-    let authUserExists = false;
-
-    // First check if account exists in Firestore database or local accounts
-    const firestoreProfile = await fetchUserProfileFromFirestore(cleanEmail);
-    const accounts = getStoredAccounts();
-    const localAccount = accounts[cleanEmail];
-
-    // If local account exists and has a saved password, check password match
-    if (localAccount && localAccount.password && localAccount.password !== password) {
-      return { success: false, error: 'Incorrect password entered. Please try again.' };
-    }
-
-    // Try Firebase Auth authentication if configured
-    if (firebaseConfig.apiKey) {
-      try {
-        const auth = getFirebaseAuth();
-        const creds = await signInWithEmailAndPassword(auth, cleanEmail, password);
-        fbUserUid = creds.user.uid;
-        authUserExists = true;
-      } catch (err: any) {
-        console.warn('Firebase Auth Login note:', err?.code, err?.message);
-        if (err?.code === 'auth/operation-not-allowed') {
-          return {
-            success: false,
-            error: "Email and password sign-in is currently disabled. Please sign in using Google."
-          };
-        }
-        if (err?.code === 'auth/wrong-password') {
-          return { success: false, error: 'Incorrect password entered. Please try again.' };
-        }
-        if (err?.code === 'auth/invalid-email') {
-          return { success: false, error: 'Please provide a valid @gmail.com email address.' };
-        }
-        // Note: Do NOT return 'Account not found' here directly when auth/invalid-credential or auth/user-not-found occurs.
-        // We evaluate firestoreProfile and localAccount below!
-      }
-    }
-
-    // If account was NOT authenticated by Firebase Auth AND doesn't exist in Firestore AND doesn't exist in local accounts:
-    if (!authUserExists && !firestoreProfile && !localAccount) {
-      return {
-        success: false,
-        error: 'Account not found. Please create an account.'
-      };
-    }
-
-    let profileToUse: UserProfile;
-
-    if (firestoreProfile) {
-      profileToUse = firestoreProfile;
-      if (fbUserUid) profileToUse.id = fbUserUid;
-    } else if (localAccount) {
-      profileToUse = localAccount.profile;
-      if (fbUserUid) profileToUse.id = fbUserUid;
-    } else {
-      const isOwnerRole = cleanEmail === 'vaibhavvarshney.in@gmail.com' || cleanEmail.includes('admin');
-      const userName = cleanEmail.split('@')[0].replace(/[._-]/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
-      profileToUse = {
-        id: fbUserUid || `usr-${Date.now()}`,
-        name: userName || 'NEET Aspirant',
-        email: cleanEmail,
-        role: isOwnerRole ? 'owner' : 'student',
-        avatar: `https://api.dicebear.com/7.x/avataaars/svg?seed=${encodeURIComponent(cleanEmail)}`,
-        enrolledSubjects: ['NEET Physics', 'NEET Chemistry', 'NEET Botany', 'NEET Zoology'],
-        targetExams: [
-          { name: 'NEET UG Official Entrance Exam', date: 'May 03', daysLeft: 42 }
-        ],
-        studyStreak: 0,
-        overallAccuracy: 0,
-        totalQuestionsSolved: 0,
-        studyHoursThisWeek: 0
-      };
-    }
-
-    await saveUserProfileToFirestore(profileToUse);
-    saveStoredAccount(cleanEmail, password, profileToUse);
-    syncProfileToStudentsList(profileToUse);
-    setCurrentUser(profileToUse);
-    setActiveView(profileToUse.role === 'owner' ? 'owner' : 'dashboard');
-    return { success: true };
-  };
-
-  const registerWithEmailAndPassword = async (name: string, email: string, password: string): Promise<{ success: boolean; error?: string }> => {
-    const cleanName = name.trim() || 'NEET Aspirant';
-    const cleanEmail = email.trim().toLowerCase();
-
-    if (!cleanEmail) {
-      return { success: false, error: 'Please enter a valid email address.' };
-    }
-    if (!password) {
-      return { success: false, error: 'Please enter a password.' };
-    }
-
-    // Verify email ends with @gmail.com
-    if (!cleanEmail.endsWith('@gmail.com')) {
-      return { success: false, error: 'Only @gmail.com email addresses are allowed for registration.' };
-    }
-
-    if (password.length < 6) {
-      return { success: false, error: 'Password must be at least 6 characters long.' };
-    }
-
-    let fbUserUid: string | null = null;
-
-    // Attempt Firebase Auth user registration if configured
-    if (firebaseConfig.apiKey) {
-      try {
-        const auth = getFirebaseAuth();
-        const creds = await createUserWithEmailAndPassword(auth, cleanEmail, password);
-        fbUserUid = creds.user.uid;
-      } catch (err: any) {
-        console.warn('Firebase Auth Register note:', err?.code, err?.message);
-        if (err?.code === 'auth/operation-not-allowed') {
-          return {
-            success: false,
-            error: "Email and password sign-in is currently disabled. Please sign in using Google."
-          };
-        }
-        if (err?.code === 'auth/email-already-in-use') {
-          return {
-            success: false,
-            error: 'An account with this email address already exists. Please sign in instead.'
-          };
-        } else if (err?.code === 'auth/weak-password') {
-          return { success: false, error: 'Password should be at least 6 characters long.' };
-        } else if (err?.code === 'auth/invalid-email') {
-          return { success: false, error: 'Please provide a valid @gmail.com email address.' };
-        }
-      }
-    }
-
-    const isOwner = cleanEmail === 'vaibhavvarshney.in@gmail.com' || cleanEmail.includes('admin');
-    const newProfile: UserProfile = {
-      id: fbUserUid || `usr-${Date.now()}`,
-      name: cleanName,
-      email: cleanEmail,
-      role: isOwner ? 'owner' : 'student',
-      avatar: `https://api.dicebear.com/7.x/avataaars/svg?seed=${encodeURIComponent(cleanName)}`,
-      enrolledSubjects: ['NEET Physics', 'NEET Chemistry', 'NEET Botany', 'NEET Zoology'],
-      targetExams: [
-        { name: 'NEET UG Official Entrance Exam', date: 'May 03', daysLeft: 42 }
-      ],
-      studyStreak: 0,
-      overallAccuracy: 0,
-      totalQuestionsSolved: 0,
-      studyHoursThisWeek: 0
-    };
-
-    await saveUserProfileToFirestore(newProfile);
-    saveStoredAccount(cleanEmail, password, newProfile);
-    syncProfileToStudentsList(newProfile);
-    setCurrentUser(newProfile);
-    setActiveView(isOwner ? 'owner' : 'dashboard');
-    return { success: true };
-  };
-
-  const resetPasswordWithOtp = async (
-    email: string,
-    otp: string,
-    newPassword: string
-  ): Promise<{ success: boolean; message?: string; error?: string }> => {
-    const cleanEmail = email.trim().toLowerCase();
-    if (!cleanEmail) {
-      return { success: false, error: 'Please enter your email address.' };
-    }
-    if (!newPassword || newPassword.length < 6) {
-      return { success: false, error: 'New password must be at least 6 characters long.' };
-    }
-
-    // Verify OTP first
-    const verifyRes = await verifyOtp(cleanEmail, otp);
-    if (!verifyRes.success) {
-      return { success: false, error: verifyRes.error || 'Invalid 6-digit OTP code.' };
-    }
-
-    // Look up existing profile or create one
-    let profile = await fetchUserProfileFromFirestore(cleanEmail);
-    const accounts = getStoredAccounts();
-    const localAccount = accounts[cleanEmail];
-
-    if (!profile && localAccount) {
-      profile = localAccount.profile;
-    }
-
-    if (!profile) {
-      const isOwnerRole = cleanEmail === 'vaibhavvarshney.in@gmail.com' || cleanEmail.includes('admin');
-      const userName = cleanEmail.split('@')[0].replace(/[._-]/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
-      profile = {
-        id: `usr-${Date.now()}`,
-        name: userName || 'NEET Aspirant',
-        email: cleanEmail,
-        role: isOwnerRole ? 'owner' : 'student',
-        avatar: `https://api.dicebear.com/7.x/avataaars/svg?seed=${encodeURIComponent(cleanEmail)}`,
-        enrolledSubjects: ['NEET Physics', 'NEET Chemistry', 'NEET Botany', 'NEET Zoology'],
-        targetExams: [{ name: 'NEET UG Official Entrance Exam', date: 'May 03', daysLeft: 42 }],
-        studyStreak: 0,
-        overallAccuracy: 0,
-        totalQuestionsSolved: 0,
-        studyHoursThisWeek: 0,
-      };
-    }
-
-    // Save updated password in local storage & profile in Firestore
-    await saveUserProfileToFirestore(profile);
-    saveStoredAccount(cleanEmail, newPassword, profile);
-    syncProfileToStudentsList(profile);
-    setCurrentUser(profile);
-    setActiveView(profile.role === 'owner' ? 'owner' : 'dashboard');
-
-    return { success: true, message: 'Password reset successfully! Logging you in...' };
-  };
-
-  const loginAsStudent = () => {
-    const accounts = getStoredAccounts();
-    const student = accounts['aarav.sharma@neet.edu.in']?.profile || INITIAL_STUDENT_USER;
-    setCurrentUser(student);
-    setActiveView('dashboard');
-  };
-
-  const loginAsOwner = () => {
-    const accounts = getStoredAccounts();
-    const owner = accounts['vaibhavvarshney.in@gmail.com']?.profile || INITIAL_OWNER_USER;
-    setCurrentUser(owner);
-    setActiveView('owner');
-  };
-
   const logout = () => {
     try {
       if (firebaseConfig.apiKey) {
         const auth = getFirebaseAuth();
-        signOut(auth);
+        if (auth) signOut(auth);
       }
     } catch {
       // ignore
@@ -1017,6 +768,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const deleteCustomExamPaper = async (codeOrId: string) => {
+    if (BUILTIN_STORED_PAPERS.some((bp) => bp.code === codeOrId || bp.id === codeOrId)) {
+      const deletedKeys = getDeletedBuiltinPaperKeys();
+      deletedKeys.add(codeOrId);
+      try {
+        localStorage.setItem('neet_deleted_builtin_custom_papers', JSON.stringify(Array.from(deletedKeys)));
+      } catch (e) {}
+    }
     setCustomExamPapers((prev) => {
       const updated = prev.filter(p => p.code !== codeOrId && p.id !== codeOrId);
       try {
@@ -1197,14 +955,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       value={{
         currentUser,
         isLoggedIn: !!currentUser,
-        sendOtp,
-        verifyOtp,
-        loginWithEmailAndPassword,
-        registerWithEmailAndPassword,
-        resetPasswordWithOtp,
         loginWithGoogle,
-        loginAsStudent,
-        loginAsOwner,
         logout,
         practiceSets,
         addPracticeSet,
