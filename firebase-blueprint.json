@@ -113,6 +113,18 @@
         "email": { "type": "string", "maxLength": 254 }
       },
       "required": ["uid", "email"]
+    },
+    "DeletedExamRegistry": {
+      "title": "Deleted Exam Registry",
+      "description": "Global registry of exam paper keys deleted by the platform owner so tests are removed for all users",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "deletedKeys": { "type": "array" },
+        "updatedByUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "deletedKeys", "updatedByUid", "updatedAt"]
     }
   },
   "firestore": {
@@ -147,6 +159,10 @@
     "/admins/{adminId}": {
       "schema": { "$ref": "#/entities/Admin" },
       "description": "Admin role documents"
+    },
+    "/app_config/{configId}": {
+      "schema": { "$ref": "#/entities/DeletedExamRegistry" },
+      "description": "Owner-managed global configuration documents such as deleted exam paper keys"
     }
   }
 }

@@ -142,6 +142,19 @@ service cloud.firestore {
         && (!('isUserUploaded' in data) || data.isUserUploaded is bool);
     }
 
+    function isValidDeletedExamRegistry(data) {
+      return data.keys().hasAll(['id', 'deletedKeys', 'updatedByUid', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'deletedKeys', 'updatedByUid', 'updatedAt'])
+        && isValidId(data.id)
+        && data.id == 'deleted_exam_papers'
+        && isValidId(data.updatedByUid)
+        && data.updatedByUid == request.auth.uid
+        && data.deletedKeys is list
+        && data.deletedKeys.size() <= 500
+        && (data.deletedKeys.size() == 0 || (data.deletedKeys[0] is string && data.deletedKeys[0].size() > 0 && data.deletedKeys[0].size() <= 128))
+        && data.updatedAt == request.time;
+    }
+
     // Admins Collection (Read own admin doc only)
     match /admins/{adminId} {
       allow get: if isSignedIn() && isValidId(adminId) && adminId == request.auth.uid;
@@ -212,7 +225,7 @@ service cloud.firestore {
             ])
           )
         );
-        allow delete: if isAdmin() || (isEmailVerified() && isValidId(userId) && isValidId(examId) && userId == request.auth.uid);
+        allow delete: if isAdmin() && isValidId(userId) && isValidId(examId);
       }
     }
 
@@ -275,7 +288,7 @@ service cloud.firestore {
           ])
         )
       );
-      allow delete: if isAdmin() || (isEmailVerified() && isValidId(paperId) && existing().userId == request.auth.uid);
+      allow delete: if isAdmin() && isValidId(paperId);
     }
 
     // Uploaded PDFs Collection
@@ -297,6 +310,19 @@ service cloud.firestore {
         )
       );
       allow delete: if isAdmin() || (isEmailVerified() && isValidId(pdfId) && existing().uploadedByUserId == request.auth.uid);
+    }
+
+    // Global App Configuration (Single known documents only, no list queries)
+    match /app_config/{configId} {
+      allow get: if isSignedIn() && isValidId(configId) && configId == 'deleted_exam_papers';
+      allow list: if false;
+      allow create: if isAdmin() && isValidId(configId) && configId == 'deleted_exam_papers'
+        && isValidDeletedExamRegistry(incoming());
+      allow update: if isAdmin() && isValidId(configId) && configId == 'deleted_exam_papers'
+        && isValidDeletedExamRegistry(incoming())
+        && incoming().id == existing().id
+        && incoming().diff(existing()).affectedKeys().hasOnly(['deletedKeys', 'updatedByUid', 'updatedAt']);
+      allow delete: if isAdmin() && isValidId(configId) && configId == 'deleted_exam_papers';
     }
   }
 }

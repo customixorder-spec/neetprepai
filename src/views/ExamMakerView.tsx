@@ -1120,25 +1120,27 @@ export const ExamMakerView: React.FC = () => {
                             <span className="px-2.5 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950/80 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 text-[10px] font-bold">
                               {paper.code || 'CUSTOM-PAPER'}
                             </span>
-                            <button
-                              onClick={() => {
-                                if (progressStorageKey && savedProgressMap[paperKey]) {
-                                  setSavedProgressMap((prev) => {
-                                    const next = { ...prev };
-                                    delete next[paperKey];
-                                    try {
-                                      localStorage.setItem(progressStorageKey, JSON.stringify(next));
-                                    } catch {}
-                                    return next;
-                                  });
-                                }
-                                deleteCustomExamPaper(paper.code || paper.id || '');
-                              }}
-                              title="Delete exam paper"
-                              className="p-1 text-slate-400 hover:text-rose-600 transition-colors cursor-pointer"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
+                            {currentUser?.role === 'owner' && (
+                              <button
+                                onClick={() => {
+                                  if (progressStorageKey && savedProgressMap[paperKey]) {
+                                    setSavedProgressMap((prev) => {
+                                      const next = { ...prev };
+                                      delete next[paperKey];
+                                      try {
+                                        localStorage.setItem(progressStorageKey, JSON.stringify(next));
+                                      } catch {}
+                                      return next;
+                                    });
+                                  }
+                                  deleteCustomExamPaper(paper.code || paper.id || '');
+                                }}
+                                title="Delete exam paper"
+                                className="p-1 text-slate-400 hover:text-rose-600 transition-colors cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
                           </div>
 
                           <h3 className="text-sm font-extrabold text-slate-900 dark:text-white leading-snug">

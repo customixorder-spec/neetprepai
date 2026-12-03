@@ -1,7 +1,11 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
 import { UserProfile, UserRole, MCQPracticeSet, StudyScheduleData, StudentRecord, CohortAnalytics, UploadedPdfRecord, MockExamPaper, ExamQuestion } from '../types';
 import { INITIAL_STUDENT_USER, MOCK_PRACTICE_SETS, INITIAL_SCHEDULE, MOCK_STUDENTS_LIST, MOCK_COHORT_ANALYTICS, INITIAL_DEFAULT_PDFS } from '../mockData';
+import { NBT_TEST_01_CELL_PAPER } from '../data/nbtTest01Cell';
+import { NBT_TEST_02_CELL_CYCLE_PAPER } from '../data/nbtTest02CellCycle';
 import { NBT_TEST_02_BREATHING_PAPER } from '../data/nbtTest02Breathing';
+import { NBT_TEST_03_CIRCULATION_PAPER } from '../data/nbtTest03Circulation';
+import { NBT_TEST_05_LOCOMOTION_PAPER } from '../data/nbtTest05Locomotion';
 import { getFirebaseAuth, firebaseConfig, isFirebaseConfigured } from '../lib/firebase';
 import { signOut, GoogleAuthProvider, signInWithPopup, onAuthStateChanged } from 'firebase/auth';
 import { 
@@ -16,7 +20,10 @@ import {
   deleteUploadedPdfFromFirestore,
   saveCustomExamPaperToFirestore,
   subscribeToCustomExamPapers,
-  deleteCustomExamPaperFromFirestore
+  deleteCustomExamPaperFromFirestore,
+  recordGlobalDeletedExamPaper,
+  removeGlobalDeletedExamPaperKeys,
+  subscribeToDeletedExamPapers
 } from '../lib/firestore';
 import { wakeLockManager } from '../lib/wakeLock';
 
@@ -158,28 +165,53 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   });
 
-  const BUILTIN_STORED_PAPERS: MockExamPaper[] = [NBT_TEST_02_BREATHING_PAPER];
+  const BUILTIN_STORED_PAPERS: MockExamPaper[] = [
+    NBT_TEST_01_CELL_PAPER,
+    NBT_TEST_02_CELL_CYCLE_PAPER,
+    NBT_TEST_02_BREATHING_PAPER,
+    NBT_TEST_03_CIRCULATION_PAPER,
+    NBT_TEST_05_LOCOMOTION_PAPER,
+  ];
+
+  const sanitizePaperKey = (raw: string): string =>
+    raw.trim().replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
 
   const getDeletedBuiltinPaperKeys = (): Set<string> => {
     try {
       const raw = localStorage.getItem('neet_deleted_builtin_custom_papers');
       const arr: string[] = raw ? JSON.parse(raw) : [];
-      return new Set(arr.filter(Boolean));
+      const keys = new Set<string>();
+      arr.filter(Boolean).forEach((k) => {
+        keys.add(k);
+        const sanitized = sanitizePaperKey(k);
+        if (sanitized) keys.add(sanitized);
+      });
+      return keys;
     } catch {
       return new Set();
     }
   };
 
-  const mergeWithBuiltinStoredPapers = (papers: MockExamPaper[]): MockExamPaper[] => {
-    const deletedKeys = getDeletedBuiltinPaperKeys();
+  const isPaperDeleted = (paper: MockExamPaper, deletedKeys: Set<string>): boolean => {
+    const candidates = [paper.code, paper.id].filter((v): v is string => Boolean(v));
+    return candidates.some((c) => deletedKeys.has(c) || deletedKeys.has(sanitizePaperKey(c)));
+  };
+
+  const mergeWithBuiltinStoredPapers = (
+    papers: MockExamPaper[],
+    extraDeletedKeys?: Set<string>
+  ): MockExamPaper[] => {
+    const deletedKeys = extraDeletedKeys ?? getDeletedBuiltinPaperKeys();
     const map = new Map<string, MockExamPaper>();
     papers.forEach((p) => {
       const key = p.code || p.id || '';
-      if (key) map.set(key, p);
+      if (key && !isPaperDeleted(p, deletedKeys)) {
+        map.set(key, p);
+      }
     });
     BUILTIN_STORED_PAPERS.forEach((bp) => {
       const key = bp.code || bp.id || '';
-      if (key && !deletedKeys.has(key) && !(bp.id && deletedKeys.has(bp.id)) && !map.has(key)) {
+      if (key && !isPaperDeleted(bp, deletedKeys) && !map.has(key)) {
         map.set(key, bp);
       }
     });
@@ -487,20 +519,61 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (!isAuthReady || !currentUser) return;
     const isOwner = currentUser.role === 'owner';
     const unsubscribe = subscribeToCustomExamPapers(currentUser.id, isOwner, (firestorePapers) => {
-      if (firestorePapers && firestorePapers.length > 0) {
-        setCustomExamPapers((prev) => {
-          const map = new Map<string, MockExamPaper>();
-          prev.forEach((p) => map.set(p.code || p.id || '', p));
-          firestorePapers.forEach((p) => map.set(p.code || p.id || '', p));
-          const merged = mergeWithBuiltinStoredPapers(
-            Array.from(map.values()).filter((p) => p.code || p.id)
-          );
-          try {
-            localStorage.setItem('neet_custom_exam_papers', JSON.stringify(merged));
-          } catch (e) {}
-          return merged;
+      const deletedKeys = getDeletedBuiltinPaperKeys();
+      setCustomExamPapers((prev) => {
+        const map = new Map<string, MockExamPaper>();
+        prev.forEach((p) => {
+          const k = p.code || p.id || '';
+          if (k && !isPaperDeleted(p, deletedKeys)) map.set(k, p);
         });
+        (firestorePapers || []).forEach((p) => {
+          const k = p.code || p.id || '';
+          if (k && !isPaperDeleted(p, deletedKeys)) map.set(k, p);
+        });
+        const merged = mergeWithBuiltinStoredPapers(
+          Array.from(map.values()).filter((p) => p.code || p.id),
+          deletedKeys
+        );
+        try {
+          localStorage.setItem('neet_custom_exam_papers', JSON.stringify(merged));
+        } catch (e) {}
+        return merged;
+      });
+    });
+    return () => unsubscribe();
+  }, [isAuthReady, currentUser?.id, currentUser?.role]);
+
+  // Subscribe to owner-managed global deleted exam registry so deleted papers disappear for all users
+  useEffect(() => {
+    if (!isAuthReady || !currentUser) return;
+    const isOwner = currentUser.role === 'owner';
+    const unsubscribe = subscribeToDeletedExamPapers((remoteDeletedKeys) => {
+      const deletedSet = new Set<string>();
+      if (isOwner) {
+        getDeletedBuiltinPaperKeys().forEach((k) => deletedSet.add(k));
       }
+      remoteDeletedKeys.forEach((k) => {
+        if (k) {
+          deletedSet.add(k);
+          const sanitized = sanitizePaperKey(k);
+          if (sanitized) deletedSet.add(sanitized);
+        }
+      });
+
+      try {
+        localStorage.setItem(
+          'neet_deleted_builtin_custom_papers',
+          JSON.stringify(Array.from(deletedSet))
+        );
+      } catch (e) {}
+
+      setCustomExamPapers((prev) => {
+        const next = mergeWithBuiltinStoredPapers(prev, deletedSet);
+        try {
+          localStorage.setItem('neet_custom_exam_papers', JSON.stringify(next));
+        } catch (e) {}
+        return next;
+      });
     });
     return () => unsubscribe();
   }, [isAuthReady, currentUser?.id, currentUser?.role]);
@@ -750,6 +823,22 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       isUserUploaded: true
     };
 
+    if (currentUser?.role === 'owner') {
+      const deletedKeys = getDeletedBuiltinPaperKeys();
+      const keysToRestore = [stampedPaper.code, stampedPaper.id].filter((v): v is string => Boolean(v));
+      let changed = false;
+      keysToRestore.forEach((k) => {
+        if (deletedKeys.delete(k)) changed = true;
+        if (deletedKeys.delete(sanitizePaperKey(k))) changed = true;
+      });
+      if (changed) {
+        try {
+          localStorage.setItem('neet_deleted_builtin_custom_papers', JSON.stringify(Array.from(deletedKeys)));
+        } catch (e) {}
+      }
+      await removeGlobalDeletedExamPaperKeys(keysToRestore);
+    }
+
     setCustomExamPapers((prev) => {
       const filtered = prev.filter(p => (p.code !== stampedPaper.code && p.id !== stampedPaper.id));
       const updated = [stampedPaper, ...filtered];
@@ -768,13 +857,25 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const deleteCustomExamPaper = async (codeOrId: string) => {
-    if (BUILTIN_STORED_PAPERS.some((bp) => bp.code === codeOrId || bp.id === codeOrId)) {
-      const deletedKeys = getDeletedBuiltinPaperKeys();
-      deletedKeys.add(codeOrId);
-      try {
-        localStorage.setItem('neet_deleted_builtin_custom_papers', JSON.stringify(Array.from(deletedKeys)));
-      } catch (e) {}
+    if (currentUser?.role !== 'owner') {
+      return;
     }
+
+    const targetPaper = customExamPapers.find((p) => p.code === codeOrId || p.id === codeOrId);
+    const keysToDelete = Array.from(
+      new Set(
+        [codeOrId, targetPaper?.code, targetPaper?.id]
+          .filter((v): v is string => Boolean(v && v.trim()))
+          .flatMap((v) => [v.trim(), sanitizePaperKey(v)])
+      )
+    );
+
+    const deletedKeys = getDeletedBuiltinPaperKeys();
+    keysToDelete.forEach((k) => deletedKeys.add(k));
+    try {
+      localStorage.setItem('neet_deleted_builtin_custom_papers', JSON.stringify(Array.from(deletedKeys)));
+    } catch (e) {}
+
     setCustomExamPapers((prev) => {
       const updated = prev.filter(p => p.code !== codeOrId && p.id !== codeOrId);
       try {
@@ -782,7 +883,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       } catch (e) {}
       return updated;
     });
-    await deleteCustomExamPaperFromFirestore(codeOrId, currentUser?.id);
+
+    await recordGlobalDeletedExamPaper(keysToDelete);
+    await deleteCustomExamPaperFromFirestore(targetPaper?.code || targetPaper?.id || codeOrId, currentUser?.id);
   };
 
   const generateRandomExamFromStoredPdfs = (

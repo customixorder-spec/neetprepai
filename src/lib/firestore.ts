@@ -514,7 +514,7 @@ export function subscribeToCustomExamPapers(
 }
 
 /**
- * Deletes a custom exam paper from Firestore.
+ * Deletes a custom exam paper from Firestore (owner-only enforced by rules).
  */
 export async function deleteCustomExamPaperFromFirestore(paperCodeOrId: string, userId?: string): Promise<boolean> {
   if (!isFirebaseConfigured) return false;
@@ -527,12 +527,146 @@ export async function deleteCustomExamPaperFromFirestore(paperCodeOrId: string, 
   const pathForDelete = `custom_exam_papers/${docKey}`;
 
   try {
-    await deleteDoc(doc(db, 'custom_exam_papers', docKey));
-    if (safeUserId) {
+    const paperRef = doc(db, 'custom_exam_papers', docKey);
+    const existingSnap = await getDoc(paperRef).catch(() => null);
+    const uploaderUid = existingSnap?.exists() ? sanitizeId(String(existingSnap.data()?.userId || '')) : '';
+
+    await deleteDoc(paperRef);
+    if (uploaderUid) {
+      await deleteDoc(doc(db, 'users', uploaderUid, 'customExams', docKey)).catch(() => {});
+    }
+    if (safeUserId && safeUserId !== uploaderUid) {
       await deleteDoc(doc(db, 'users', safeUserId, 'customExams', docKey)).catch(() => {});
     }
     return true;
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, pathForDelete);
   }
+}
+
+/**
+ * Records deleted exam paper identifiers globally so all users lose access to exams deleted by the owner.
+ */
+export async function recordGlobalDeletedExamPaper(keys: string[]): Promise<boolean> {
+  if (!isFirebaseConfigured) return false;
+  const db = getDb();
+  const auth = getFirebaseAuth();
+  if (!db || !auth?.currentUser) return false;
+
+  const registryPath = 'app_config/deleted_exam_papers';
+  const registryRef = doc(db, 'app_config', 'deleted_exam_papers');
+  const safeUid = sanitizeId(auth.currentUser.uid);
+
+  const normalizedIncoming: string[] = [];
+  keys.forEach((raw) => {
+    const trimmed = String(raw || '').trim().slice(0, 128);
+    if (trimmed) {
+      normalizedIncoming.push(trimmed);
+      const sanitized = sanitizeId(trimmed);
+      if (sanitized && sanitized !== trimmed) {
+        normalizedIncoming.push(sanitized);
+      }
+    }
+  });
+
+  if (normalizedIncoming.length === 0) return true;
+
+  try {
+    const existingSnap = await getDoc(registryRef).catch(() => null);
+    const existingKeys: string[] =
+      existingSnap?.exists() && Array.isArray(existingSnap.data()?.deletedKeys)
+        ? existingSnap.data()!.deletedKeys.filter((k: unknown) => typeof k === 'string' && k.length > 0 && k.length <= 128)
+        : [];
+
+    const mergedKeys = Array.from(new Set([...existingKeys, ...normalizedIncoming])).slice(-500);
+
+    await setDoc(registryRef, {
+      id: 'deleted_exam_papers',
+      deletedKeys: mergedKeys,
+      updatedByUid: safeUid,
+      updatedAt: serverTimestamp(),
+    });
+    return true;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, registryPath);
+  }
+}
+
+/**
+ * Removes keys from the global deleted exam registry if the owner re-adds a paper with the same code/id.
+ */
+export async function removeGlobalDeletedExamPaperKeys(keys: string[]): Promise<boolean> {
+  if (!isFirebaseConfigured) return false;
+  const db = getDb();
+  const auth = getFirebaseAuth();
+  if (!db || !auth?.currentUser) return false;
+
+  const registryPath = 'app_config/deleted_exam_papers';
+  const registryRef = doc(db, 'app_config', 'deleted_exam_papers');
+  const safeUid = sanitizeId(auth.currentUser.uid);
+
+  const toRemove = new Set<string>();
+  keys.forEach((raw) => {
+    const trimmed = String(raw || '').trim();
+    if (trimmed) {
+      toRemove.add(trimmed);
+      toRemove.add(sanitizeId(trimmed));
+    }
+  });
+  if (toRemove.size === 0) return true;
+
+  try {
+    const existingSnap = await getDoc(registryRef).catch(() => null);
+    if (!existingSnap?.exists()) return true;
+    const existingKeys: string[] = Array.isArray(existingSnap.data()?.deletedKeys)
+      ? existingSnap.data()!.deletedKeys
+      : [];
+    const filtered = existingKeys.filter((k) => typeof k === 'string' && !toRemove.has(k));
+    if (filtered.length === existingKeys.length) return true;
+
+    await setDoc(registryRef, {
+      id: 'deleted_exam_papers',
+      deletedKeys: filtered,
+      updatedByUid: safeUid,
+      updatedAt: serverTimestamp(),
+    });
+    return true;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, registryPath);
+  }
+}
+
+/**
+ * Subscribes to the owner-managed global deleted exam paper registry for all signed-in users.
+ */
+export function subscribeToDeletedExamPapers(
+  onUpdate: (deletedKeys: string[]) => void
+): () => void {
+  if (!isFirebaseConfigured) return () => {};
+  const db = getDb();
+  const auth = getFirebaseAuth();
+  if (!db || !auth?.currentUser) return () => {};
+
+  const registryPath = 'app_config/deleted_exam_papers';
+  const registryRef = doc(db, 'app_config', 'deleted_exam_papers');
+
+  const unsubscribe = onSnapshot(
+    registryRef,
+    (docSnap) => {
+      if (docSnap.exists()) {
+        const data = docSnap.data();
+        const keys = Array.isArray(data?.deletedKeys)
+          ? data.deletedKeys.filter((k: unknown): k is string => typeof k === 'string' && k.length > 0)
+          : [];
+        onUpdate(keys);
+      } else {
+        onUpdate([]);
+      }
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.GET, registryPath);
+    }
+  );
+
+  return unsubscribe;
 }
