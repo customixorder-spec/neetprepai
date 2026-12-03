@@ -155,6 +155,39 @@ service cloud.firestore {
         && data.updatedAt == request.time;
     }
 
+    function isValidMistakeQuestion(data) {
+      return data.keys().hasAll(['id', 'userId', 'questionText', 'options', 'correctOptionIndex', 'status', 'missCount', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'userId', 'questionText', 'options', 'correctOptionIndex',
+          'detailedSolution', 'hint', 'topic', 'subject', 'sourceExamTitle',
+          'sourceType', 'status', 'lastUserSelectedIndex', 'imageUrl', 'imageAlt',
+          'matchTable', 'boxItems', 'codeSnippet', 'missCount', 'mastered',
+          'lastMissedAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.userId)
+        && data.questionText is string && data.questionText.size() > 0 && data.questionText.size() <= 5000
+        && data.options is list && data.options.size() > 0 && data.options.size() <= 10 && data.options[0] is string
+        && data.correctOptionIndex is number && data.correctOptionIndex >= 0 && data.correctOptionIndex < data.options.size()
+        && data.status in ['wrong', 'skipped']
+        && data.missCount is number && data.missCount >= 1 && data.missCount <= 1000
+        && data.updatedAt == request.time
+        && (!('detailedSolution' in data) || (data.detailedSolution is string && data.detailedSolution.size() <= 10000))
+        && (!('hint' in data) || (data.hint is string && data.hint.size() <= 2000))
+        && (!('topic' in data) || (data.topic is string && data.topic.size() <= 200))
+        && (!('subject' in data) || (data.subject is string && data.subject.size() <= 120))
+        && (!('sourceExamTitle' in data) || (data.sourceExamTitle is string && data.sourceExamTitle.size() <= 300))
+        && (!('sourceType' in data) || data.sourceType in ['exam', 'practice'])
+        && (!('lastUserSelectedIndex' in data) || data.lastUserSelectedIndex is number)
+        && (!('imageUrl' in data) || (data.imageUrl is string && data.imageUrl.size() <= 1000))
+        && (!('imageAlt' in data) || (data.imageAlt is string && data.imageAlt.size() <= 300))
+        && (!('matchTable' in data) || data.matchTable is map)
+        && (!('boxItems' in data) || (data.boxItems is list && data.boxItems.size() <= 50 && (data.boxItems.size() == 0 || data.boxItems[0] is string)))
+        && (!('codeSnippet' in data) || (data.codeSnippet is string && data.codeSnippet.size() <= 10000))
+        && (!('mastered' in data) || data.mastered is bool)
+        && (!('lastMissedAt' in data) || (data.lastMissedAt is string && data.lastMissedAt.size() <= 100));
+    }
+
     // Admins Collection (Read own admin doc only)
     match /admins/{adminId} {
       allow get: if isSignedIn() && isValidId(adminId) && adminId == request.auth.uid;
@@ -226,6 +259,30 @@ service cloud.firestore {
           )
         );
         allow delete: if isAdmin() && isValidId(userId) && isValidId(examId);
+      }
+
+      // User Wrong & Skipped Questions Folder Subcollection
+      match /mistakeQuestions/{mistakeId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(mistakeId) && (userId == request.auth.uid || isAdmin());
+        allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+        allow create: if isEmailVerified() && isValidId(userId) && isValidId(mistakeId) && isValidMistakeQuestion(incoming())
+          && (userId == request.auth.uid || isAdmin())
+          && incoming().userId == userId
+          && incoming().id == mistakeId;
+        allow update: if isEmailVerified() && isValidId(userId) && isValidId(mistakeId) && isValidMistakeQuestion(incoming()) && (
+          isAdmin() || (
+            userId == request.auth.uid
+            && incoming().userId == existing().userId
+            && incoming().id == existing().id
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'questionText', 'options', 'correctOptionIndex', 'detailedSolution',
+              'hint', 'topic', 'subject', 'sourceExamTitle', 'sourceType', 'status',
+              'lastUserSelectedIndex', 'imageUrl', 'imageAlt', 'matchTable',
+              'boxItems', 'codeSnippet', 'missCount', 'mastered', 'lastMissedAt', 'updatedAt'
+            ])
+          )
+        );
+        allow delete: if isAdmin() || (isEmailVerified() && isValidId(userId) && isValidId(mistakeId) && userId == request.auth.uid);
       }
     }
 

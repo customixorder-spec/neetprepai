@@ -9,9 +9,10 @@ import {
   serverTimestamp,
   deleteDoc,
   where,
+  writeBatch,
 } from 'firebase/firestore';
 import { getDb, getFirebaseAuth, isFirebaseConfigured } from './firebase';
-import { UserProfile, StudentRecord, MCQPracticeSet, UploadedPdfRecord, MockExamPaper } from '../types';
+import { UserProfile, StudentRecord, MCQPracticeSet, UploadedPdfRecord, MockExamPaper, MistakeQuestionItem } from '../types';
 
 export enum OperationType {
   CREATE = 'create',
@@ -670,3 +671,179 @@ export function subscribeToDeletedExamPapers(
 
   return unsubscribe;
 }
+
+/**
+ * Generates a deterministic Firestore-safe document ID for a mistake/skipped question.
+ */
+export function buildMistakeQuestionId(questionText: string, correctOptionIndex: number): string {
+  const normalized = `${questionText.toLowerCase().replace(/\s+/g, ' ').trim()}::${correctOptionIndex}`;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x811c9dc5;
+  for (let i = 0; i < normalized.length; i++) {
+    const ch = normalized.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch ^ (i & 0xff);
+    h2 = Math.imul(h2, 0x01000193);
+  }
+  const hex = `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+  return `mq_${hex}`;
+}
+
+function buildSanitizedMistakePayload(safeUserId: string, item: MistakeQuestionItem) {
+  const options = (Array.isArray(item.options) && item.options.length > 0 ? item.options : ['Option A'])
+    .slice(0, 10)
+    .map((o) => String(o ?? '').slice(0, 1000));
+  const correctIdx =
+    typeof item.correctOptionIndex === 'number' &&
+    item.correctOptionIndex >= 0 &&
+    item.correctOptionIndex < options.length
+      ? item.correctOptionIndex
+      : 0;
+
+  return stripUndefined({
+    id: sanitizeId(item.id || buildMistakeQuestionId(item.questionText, correctIdx)),
+    userId: safeUserId,
+    questionText: String(item.questionText || 'NEET Question').slice(0, 5000),
+    options,
+    correctOptionIndex: correctIdx,
+    detailedSolution: item.detailedSolution ? String(item.detailedSolution).slice(0, 10000) : '',
+    hint: item.hint ? String(item.hint).slice(0, 2000) : undefined,
+    topic: String(item.topic || 'NEET Syllabus').slice(0, 200),
+    subject: String(item.subject || 'NEET UG').slice(0, 120),
+    sourceExamTitle: String(item.sourceExamTitle || 'NEET Test').slice(0, 300),
+    sourceType: item.sourceType === 'practice' ? 'practice' : 'exam',
+    status: item.status === 'skipped' ? 'skipped' : 'wrong',
+    lastUserSelectedIndex:
+      typeof item.lastUserSelectedIndex === 'number' ? item.lastUserSelectedIndex : undefined,
+    imageUrl: item.imageUrl ? String(item.imageUrl).slice(0, 1000) : undefined,
+    imageAlt: item.imageAlt ? String(item.imageAlt).slice(0, 300) : undefined,
+    matchTable: item.matchTable,
+    boxItems: Array.isArray(item.boxItems)
+      ? item.boxItems.slice(0, 50).map((b) => String(b).slice(0, 500))
+      : undefined,
+    codeSnippet: item.codeSnippet ? String(item.codeSnippet).slice(0, 10000) : undefined,
+    missCount: Math.min(1000, Math.max(1, Math.floor(item.missCount || 1))),
+    mastered: Boolean(item.mastered),
+    lastMissedAt: String(item.lastMissedAt || new Date().toISOString()).slice(0, 100),
+    updatedAt: serverTimestamp(),
+  });
+}
+
+/**
+ * Saves wrong and skipped questions to the user's mistakeQuestions subcollection in Firestore.
+ */
+export async function saveMistakeQuestionsBatchToFirestore(
+  userId: string,
+  items: MistakeQuestionItem[]
+): Promise<boolean> {
+  if (!isFirebaseConfigured || items.length === 0) return false;
+  const db = getDb();
+  const auth = getFirebaseAuth();
+  if (!db || !auth?.currentUser) return false;
+
+  const safeUserId = sanitizeId(auth.currentUser.uid || userId);
+  const pathPrefix = `users/${safeUserId}/mistakeQuestions`;
+
+  try {
+    const chunkSize = 400;
+    for (let i = 0; i < items.length; i += chunkSize) {
+      const chunk = items.slice(i, i + chunkSize);
+      const batch = writeBatch(db);
+      chunk.forEach((item) => {
+        const payload = buildSanitizedMistakePayload(safeUserId, item);
+        batch.set(doc(db, 'users', safeUserId, 'mistakeQuestions', payload.id), payload, {
+          merge: true,
+        });
+      });
+      await batch.commit();
+    }
+    return true;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, pathPrefix);
+  }
+}
+
+/**
+ * Subscribes to the authenticated user's Wrong & Skipped Questions folder.
+ */
+export function subscribeToUserMistakeQuestions(
+  userId: string,
+  onUpdate: (items: MistakeQuestionItem[]) => void
+): () => void {
+  if (!isFirebaseConfigured) return () => {};
+  const db = getDb();
+  const auth = getFirebaseAuth();
+  if (!db || !auth?.currentUser) return () => {};
+
+  const safeUserId = sanitizeId(auth.currentUser.uid || userId);
+  const pathForOnSnapshot = `users/${safeUserId}/mistakeQuestions`;
+  const colRef = collection(db, 'users', safeUserId, 'mistakeQuestions');
+  const q = query(colRef, where('userId', '==', safeUserId));
+
+  const unsubscribe = onSnapshot(
+    q,
+    (snapshot) => {
+      const items: MistakeQuestionItem[] = [];
+      snapshot.forEach((docSnap) => {
+        const data = docSnap.data();
+        items.push({
+          id: docSnap.id,
+          userId: data.userId || safeUserId,
+          questionText: data.questionText || '',
+          options: Array.isArray(data.options) ? data.options : [],
+          correctOptionIndex: typeof data.correctOptionIndex === 'number' ? data.correctOptionIndex : 0,
+          detailedSolution: data.detailedSolution || '',
+          hint: data.hint,
+          topic: data.topic || 'NEET Syllabus',
+          subject: data.subject || 'NEET UG',
+          sourceExamTitle: data.sourceExamTitle || 'NEET Test',
+          sourceType: data.sourceType === 'practice' ? 'practice' : 'exam',
+          status: data.status === 'skipped' ? 'skipped' : 'wrong',
+          lastUserSelectedIndex:
+            typeof data.lastUserSelectedIndex === 'number' ? data.lastUserSelectedIndex : undefined,
+          imageUrl: data.imageUrl,
+          imageAlt: data.imageAlt,
+          matchTable: data.matchTable,
+          boxItems: Array.isArray(data.boxItems) ? data.boxItems : undefined,
+          codeSnippet: data.codeSnippet,
+          missCount: typeof data.missCount === 'number' ? data.missCount : 1,
+          mastered: Boolean(data.mastered),
+          lastMissedAt: data.lastMissedAt || new Date().toISOString(),
+        });
+      });
+      items.sort((a, b) => new Date(b.lastMissedAt).getTime() - new Date(a.lastMissedAt).getTime());
+      onUpdate(items);
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, pathForOnSnapshot);
+    }
+  );
+
+  return unsubscribe;
+}
+
+/**
+ * Deletes a single question from the user's Wrong & Skipped Questions folder.
+ */
+export async function deleteMistakeQuestionFromFirestore(
+  userId: string,
+  mistakeId: string
+): Promise<boolean> {
+  if (!isFirebaseConfigured) return false;
+  const db = getDb();
+  const auth = getFirebaseAuth();
+  if (!db || !auth?.currentUser) return false;
+
+  const safeUserId = sanitizeId(auth.currentUser.uid || userId);
+  const safeMistakeId = sanitizeId(mistakeId);
+  const docPath = `users/${safeUserId}/mistakeQuestions/${safeMistakeId}`;
+
+  try {
+    await deleteDoc(doc(db, 'users', safeUserId, 'mistakeQuestions', safeMistakeId));
+    return true;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, docPath);
+  }
+}
+

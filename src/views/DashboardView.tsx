@@ -18,11 +18,12 @@ import {
   Zap,
   BookOpen,
   TrendingUp,
-  BarChart3
+  BarChart3,
+  FolderOpen
 } from 'lucide-react';
 
 export const DashboardView: React.FC = () => {
-  const { currentUser, practiceSets, setActiveView, setSelectedPracticeSet } = useAuth();
+  const { currentUser, practiceSets, setActiveView, setSelectedPracticeSet, mistakeQuestions, openMistakeFolder } = useAuth();
 
   const hasStudentData = Boolean(
     currentUser && (
@@ -400,6 +401,32 @@ export const DashboardView: React.FC = () => {
                 </div>
               ))}
             </div>
+          </div>
+
+          {/* Wrong & Skipped Questions Interactive Folder Shortcut */}
+          <div className="p-3.5 sm:p-4 rounded-2xl bg-white dark:bg-slate-900 border border-rose-200/80 dark:border-rose-900/60 shadow-xs flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-9 h-9 rounded-xl bg-rose-100 dark:bg-rose-950 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
+                <FolderOpen className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white truncate">
+                  Wrong & Skipped MCQ Folder
+                </h3>
+                <p className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                  {mistakeQuestions.length === 0
+                    ? 'Missed & skipped test questions appear here for revision'
+                    : `${mistakeQuestions.filter((m) => !m.mastered).length} to revise • ${mistakeQuestions.length} total saved MCQs`}
+                </p>
+              </div>
+            </div>
+            <button
+              onClick={openMistakeFolder}
+              className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs transition-colors shrink-0 cursor-pointer flex items-center gap-1"
+            >
+              <span>Practice</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
           </div>
 
           {/* Recent Practice Sets Completed */}

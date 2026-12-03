@@ -3,7 +3,7 @@
 ## 1. Data Invariants
 1. Unauthenticated requests (`request.auth == null`) or unverified emails (`request.auth.token.email_verified != true`) are denied for all reads and writes.
 2. Users can only create, read, or update their own `/users/{userId}` document (`userId == request.auth.uid`), and cannot self-assign `role == 'owner'` unless verified as an admin.
-3. Users can only access `/users/{userId}/practiceSets/{setId}` and `/users/{userId}/customExams/{examId}` when `userId == request.auth.uid` (or `isAdmin()`).
+3. Users can only access `/users/{userId}/practiceSets/{setId}`, `/users/{userId}/customExams/{examId}`, and `/users/{userId}/mistakeQuestions/{mistakeId}` when `userId == request.auth.uid` (or `isAdmin()`).
 4. Student PII in `/students/{studentId}` can only be read or listed by the student who owns the record (`resource.data.id == request.auth.uid`) or an admin (`isAdmin()`).
 5. Global collections `/practice_sets/{setId}`, `/custom_exam_papers/{paperId}`, and `/uploaded_pdfs/{pdfId}` require `userId`/`uploadedByUserId == request.auth.uid` on create/update/list, unless `isAdmin()`. Deletion of exam papers in `/custom_exam_papers/{paperId}` and `/users/{userId}/customExams/{examId}` is strictly restricted to `isAdmin()`.
 6. All document IDs match `^[a-zA-Z0-9_\-]+$` (<= 128 chars), all strings have bounded `.size()`, all timestamps match `request.time`, and unknown shadow fields are rejected via `keys().hasOnly(...)` and `affectedKeys().hasOnly(...)`.

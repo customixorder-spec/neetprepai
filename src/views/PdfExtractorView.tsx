@@ -112,7 +112,7 @@ export const NEET_CHAPTERS_BY_CATEGORY: Record<string, string[]> = {
 };
 
 export const PdfExtractorView: React.FC = () => {
-  const { addPracticeSet, currentUser, addUploadedPdf, selectedPracticeSet, setSelectedPracticeSet } = useAuth();
+  const { addPracticeSet, currentUser, addUploadedPdf, selectedPracticeSet, setSelectedPracticeSet, saveMistakeQuestions } = useAuth();
   
   // Tab State: 'paragraph' | 'file'
   const [activeTab, setActiveTab] = useState<'paragraph' | 'file'>('paragraph');
@@ -211,6 +211,29 @@ export const PdfExtractorView: React.FC = () => {
       score: scorePct,
       completed: true,
     };
+
+    const missedItems = activeSet.questions
+      .filter((q) => userAnswers[q.id] !== q.answerIndex)
+      .map((q) => {
+        const selectedIdx = userAnswers[q.id];
+        return {
+          questionText: q.question,
+          options: q.options,
+          correctOptionIndex: q.answerIndex,
+          detailedSolution: q.explanation || '',
+          hint: q.hint,
+          topic: q.topic || activeSet.subject,
+          subject: activeSet.subject,
+          sourceExamTitle: activeSet.title,
+          sourceType: 'practice' as const,
+          status: (selectedIdx === undefined ? 'skipped' : 'wrong') as 'wrong' | 'skipped',
+          lastUserSelectedIndex: selectedIdx,
+        };
+      });
+
+    if (missedItems.length > 0) {
+      saveMistakeQuestions(missedItems);
+    }
 
     setTestSubmitted(true);
     addPracticeSet(completedSet);

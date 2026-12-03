@@ -1,12 +1,13 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useAuth } from '../context/AuthContext';
-import { MockExamPaper, ExamQuestion, UploadedPdfRecord } from '../types';
+import { MockExamPaper, ExamQuestion, UploadedPdfRecord, MistakeQuestionItem } from '../types';
 import { AUTHENTIC_NEET_MOCK_PAPERS } from '../data/neetMockPapers';
 import { 
   GraduationCap, 
   Sparkles, 
   Clock, 
   CheckCircle2, 
+  XCircle,
   RotateCcw, 
   Award, 
   FileText, 
@@ -32,7 +33,9 @@ import {
   Database,
   Calendar,
   SunMedium,
-  Eye
+  Eye,
+  FolderOpen,
+  HelpCircle
 } from 'lucide-react';
 import { useWakeLock } from '../lib/useWakeLock';
 
@@ -68,7 +71,7 @@ interface SavedExamProgress {
   lastUpdatedAt: string;
 }
 
-type MakerTab = 'pdf-extract' | 'random-test' | 'pre-made' | 'my-library';
+type MakerTab = 'pdf-extract' | 'random-test' | 'pre-made' | 'my-library' | 'mistake-folder';
 
 export const ExamMakerView: React.FC = () => {
   const { 
@@ -79,11 +82,19 @@ export const ExamMakerView: React.FC = () => {
     generateRandomExamFromStoredPdfs,
     uploadedPdfs,
     addUploadedPdf,
-    recordQuestionSolved
+    recordQuestionSolved,
+    examMakerTab,
+    setExamMakerTab,
+    mistakeQuestions,
+    saveMistakeQuestions,
+    markMistakeQuestionMastered,
+    removeMistakeQuestion,
+    clearMasteredMistakes
   } = useAuth();
 
   // Navigation tab inside AI Paper Maker
-  const [makerTab, setMakerTab] = useState<MakerTab>('pdf-extract');
+  const makerTab: MakerTab = examMakerTab;
+  const setMakerTab = setExamMakerTab;
 
   // Active Exam Solving State
   const [activeExam, setActiveExam] = useState<MockExamPaper | null>(null);
@@ -92,6 +103,17 @@ export const ExamMakerView: React.FC = () => {
   const [timeLeft, setTimeLeft] = useState<number>(0);
   const [isExamSubmitted, setIsExamSubmitted] = useState<boolean>(false);
   const [examResult, setExamResult] = useState<{ score: number; totalMarks: number; grade: string; percentage: number } | null>(null);
+  const autoAdvanceTimerRef = useRef<number | null>(null);
+
+  // Wrong & Skipped Folder Interactive State
+  const [mistakeFilter, setMistakeFilter] = useState<'all' | 'wrong' | 'skipped' | 'needs-review' | 'mastered'>('all');
+  const [mistakeSubjectFilter, setMistakeSubjectFilter] = useState<string>('All Subjects');
+  const [mistakeInlineAnswers, setMistakeInlineAnswers] = useState<{ [id: string]: number }>({});
+  const [mistakeShowSolution, setMistakeShowSolution] = useState<{ [id: string]: boolean }>({});
+  const [mistakeShowHint, setMistakeShowHint] = useState<{ [id: string]: boolean }>({});
+  const [mistakePlayerMode, setMistakePlayerMode] = useState<'cards' | 'player'>('cards');
+  const [mistakePlayerIndex, setMistakePlayerIndex] = useState<number>(0);
+  const [mistakeImportNotice, setMistakeImportNotice] = useState<string | null>(null);
 
   // PDF Extraction Form State
   const [pdfFile, setPdfFile] = useState<File | null>(null);
@@ -244,6 +266,22 @@ export const ExamMakerView: React.FC = () => {
     }
   }, [timeLeft]);
 
+  const clearAutoAdvanceTimer = () => {
+    if (autoAdvanceTimerRef.current !== null) {
+      window.clearTimeout(autoAdvanceTimerRef.current);
+      autoAdvanceTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    return () => clearAutoAdvanceTimer();
+  }, []);
+
+  const goToQuestion = (index: number) => {
+    clearAutoAdvanceTimer();
+    setCurrentQIndex(index);
+  };
+
   if (!currentUser) return null;
 
   // Handle Drag & Drop
@@ -291,6 +329,7 @@ export const ExamMakerView: React.FC = () => {
 
   // Start a fresh exam attempt (or Attempt Again)
   const handleStartExam = (exam: MockExamPaper) => {
+    clearAutoAdvanceTimer();
     const paperKey = getPaperKey(exam);
     if (progressStorageKey && savedProgressMap[paperKey]) {
       setSavedProgressMap((prev) => {
@@ -315,6 +354,7 @@ export const ExamMakerView: React.FC = () => {
 
   // Open previous attempt in review mode (if submitted) or resume mid-test
   const handleViewPreviousProgress = (exam: MockExamPaper, progress: SavedExamProgress) => {
+    clearAutoAdvanceTimer();
     setActiveExam(exam);
     setUserAnswers(progress.userAnswers || {});
     setCurrentQIndex(
@@ -330,6 +370,7 @@ export const ExamMakerView: React.FC = () => {
 
   // Save current progress before exiting active exam view
   const handleExitActiveExam = () => {
+    clearAutoAdvanceTimer();
     if (activeExam) {
       persistExamProgress(
         activeExam,
@@ -543,6 +584,7 @@ export const ExamMakerView: React.FC = () => {
   // Submit Exam
   const handleFinishExam = () => {
     if (!activeExam) return;
+    clearAutoAdvanceTimer();
 
     let totalMarksEarned = 0;
     let attemptedCount = 0;
@@ -576,8 +618,97 @@ export const ExamMakerView: React.FC = () => {
     setIsExamSubmitted(true);
     recordQuestionSolved(attemptedCount);
 
+    // Save all wrong and skipped questions to the user's unified interactive folder
+    const isMistakeDrill = activeExam.code?.startsWith('MISTAKE-DRILL-');
+    if (isMistakeDrill) {
+      activeExam.questions.forEach((q) => {
+        const originalId = q.id.replace(/^drill_/, '');
+        const selected = userAnswers[q.id];
+        if (selected === q.correctOptionIndex) {
+          markMistakeQuestionMastered(originalId, true);
+        } else {
+          markMistakeQuestionMastered(originalId, false);
+        }
+      });
+    } else {
+      const missedItems = activeExam.questions
+        .filter((q) => userAnswers[q.id] !== q.correctOptionIndex)
+        .map((q) => {
+          const selectedIdx = userAnswers[q.id];
+          return {
+            questionText: q.questionText,
+            options: q.options,
+            correctOptionIndex: q.correctOptionIndex,
+            detailedSolution: q.detailedSolution || '',
+            topic: q.topic || activeExam.subject,
+            subject: activeExam.subject,
+            sourceExamTitle: activeExam.examTitle,
+            sourceType: 'exam' as const,
+            status: (selectedIdx === undefined ? 'skipped' : 'wrong') as 'wrong' | 'skipped',
+            lastUserSelectedIndex: selectedIdx,
+            imageUrl: q.imageUrl,
+            imageAlt: q.imageAlt,
+            matchTable: q.matchTable,
+            boxItems: q.boxItems,
+            codeSnippet: q.codeSnippet,
+          };
+        });
+
+      if (missedItems.length > 0) {
+        saveMistakeQuestions(missedItems);
+      }
+    }
+
     // Automatically trigger AI analysis of incorrect answers for NCERT chapter prioritization
     analyzeIncorrectAnswers(activeExam, userAnswers);
+  };
+
+  // Import wrong & skipped questions from any previously submitted tests saved in local progress
+  const handleImportPastTestMistakes = async () => {
+    const allPapers: MockExamPaper[] = [...AUTHENTIC_NEET_MOCK_PAPERS, ...customExamPapers];
+    const submittedProgressList = (Object.values(savedProgressMap) as SavedExamProgress[]).filter((p) => p.isSubmitted);
+
+    if (submittedProgressList.length === 0) {
+      setMistakeImportNotice('No previously submitted test attempts found to import.');
+      return;
+    }
+
+    const collected: Array<Omit<MistakeQuestionItem, 'id' | 'userId' | 'missCount' | 'lastMissedAt'>> = [];
+
+    submittedProgressList.forEach((prog) => {
+      const matchedPaper = allPapers.find((p) => getPaperKey(p) === prog.paperKey);
+      if (!matchedPaper) return;
+      matchedPaper.questions.forEach((q) => {
+        const selectedIdx = prog.userAnswers?.[q.id];
+        if (selectedIdx !== q.correctOptionIndex) {
+          collected.push({
+            questionText: q.questionText,
+            options: q.options,
+            correctOptionIndex: q.correctOptionIndex,
+            detailedSolution: q.detailedSolution || '',
+            topic: q.topic || matchedPaper.subject,
+            subject: matchedPaper.subject,
+            sourceExamTitle: matchedPaper.examTitle,
+            sourceType: 'exam',
+            status: selectedIdx === undefined ? 'skipped' : 'wrong',
+            lastUserSelectedIndex: selectedIdx,
+            imageUrl: q.imageUrl,
+            imageAlt: q.imageAlt,
+            matchTable: q.matchTable,
+            boxItems: q.boxItems,
+            codeSnippet: q.codeSnippet,
+          });
+        }
+      });
+    });
+
+    if (collected.length === 0) {
+      setMistakeImportNotice('All previously submitted tests were 100% correct!');
+      return;
+    }
+
+    await saveMistakeQuestions(collected);
+    setMistakeImportNotice(`Synced ${collected.length} wrong/skipped questions from your past completed tests.`);
   };
 
   // Format seconds into HH:MM:SS or MM:SS
@@ -718,6 +849,26 @@ export const ExamMakerView: React.FC = () => {
                   {customExamPapers.length}
                 </span>
               )}
+            </button>
+
+            <button
+              id="tab-mistake-folder"
+              onClick={() => setMakerTab('mistake-folder')}
+              className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition-all shrink-0 cursor-pointer ${
+                makerTab === 'mistake-folder'
+                  ? 'bg-rose-600 text-white shadow-xs'
+                  : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700'
+              }`}
+            >
+              <FolderOpen className="w-4 h-4" />
+              <span>Wrong & Skipped Folder</span>
+              <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-extrabold ${
+                makerTab === 'mistake-folder'
+                  ? 'bg-white/20 text-white'
+                  : 'bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300'
+              }`}>
+                {mistakeQuestions.length}
+              </span>
             </button>
 
           </div>
@@ -1216,6 +1367,567 @@ export const ExamMakerView: React.FC = () => {
             </div>
           )}
 
+          {/* TAB 5: WRONG & SKIPPED QUESTIONS INTERACTIVE MCQ FOLDER */}
+          {makerTab === 'mistake-folder' && (() => {
+            const wrongCount = mistakeQuestions.filter((m) => m.status === 'wrong').length;
+            const skippedCount = mistakeQuestions.filter((m) => m.status === 'skipped').length;
+            const masteredCount = mistakeQuestions.filter((m) => m.mastered).length;
+            const needsReviewCount = mistakeQuestions.filter((m) => !m.mastered).length;
+            const hasSubmittedPastTests = (Object.values(savedProgressMap) as SavedExamProgress[]).some((p) => p.isSubmitted);
+
+            const filteredMistakes = mistakeQuestions.filter((m) => {
+              if (mistakeFilter === 'wrong' && m.status !== 'wrong') return false;
+              if (mistakeFilter === 'skipped' && m.status !== 'skipped') return false;
+              if (mistakeFilter === 'needs-review' && m.mastered) return false;
+              if (mistakeFilter === 'mastered' && !m.mastered) return false;
+              if (mistakeSubjectFilter !== 'All Subjects') {
+                const subLower = mistakeSubjectFilter.toLowerCase();
+                if (
+                  !(m.subject || '').toLowerCase().includes(subLower) &&
+                  !(m.topic || '').toLowerCase().includes(subLower)
+                ) {
+                  return false;
+                }
+              }
+              return true;
+            });
+
+            const safePlayerIdx = Math.min(mistakePlayerIndex, Math.max(0, filteredMistakes.length - 1));
+
+            const handleLaunchMistakeDrill = () => {
+              if (filteredMistakes.length === 0) return;
+              const drillQuestions: ExamQuestion[] = filteredMistakes.map((m, idx) => ({
+                id: `drill_${m.id}`,
+                qNumber: idx + 1,
+                topic: m.topic || m.subject || 'Revision',
+                marks: 4,
+                questionText: m.questionText,
+                imageUrl: m.imageUrl,
+                imageAlt: m.imageAlt,
+                matchTable: m.matchTable,
+                boxItems: m.boxItems,
+                codeSnippet: m.codeSnippet,
+                options: m.options,
+                correctOptionIndex: m.correctOptionIndex,
+                detailedSolution: m.detailedSolution || 'Review NCERT concept for this question.',
+              }));
+              const drillPaper: MockExamPaper = {
+                id: `mistake-drill-${Date.now()}`,
+                examTitle: `Wrong & Skipped Questions Practice (${drillQuestions.length} Qs)`,
+                subject: mistakeSubjectFilter === 'All Subjects' ? 'Mixed NEET Revision' : mistakeSubjectFilter,
+                code: `MISTAKE-DRILL-${Date.now().toString().slice(-6)}`,
+                durationMinutes: Math.max(15, Math.min(180, drillQuestions.length * 2)),
+                totalMarks: drillQuestions.length * 4,
+                instructions: [
+                  `Targeted interactive MCQ test built from ${drillQuestions.length} wrong or skipped questions in your folder.`,
+                  'Marking Scheme: +4 Marks for correct answer, -1 Mark for wrong option.',
+                  'Questions answered correctly during this drill will be marked Mastered in your folder.',
+                ],
+                questions: drillQuestions,
+                createdAt: new Date().toISOString(),
+                isUserUploaded: false,
+              };
+              handleStartExam(drillPaper);
+            };
+
+            const renderInteractiveMistakeCard = (item: MistakeQuestionItem, displayIdx: number) => {
+              const chosenIdx = mistakeInlineAnswers[item.id];
+              const hasAttempted = chosenIdx !== undefined;
+              const isSolvedCorrect = chosenIdx === item.correctOptionIndex;
+              const showSol = Boolean(mistakeShowSolution[item.id] || hasAttempted);
+
+              return (
+                <div
+                  key={item.id}
+                  className={`p-5 rounded-2xl bg-white dark:bg-slate-900 border transition-all space-y-4 shadow-2xs ${
+                    item.mastered
+                      ? 'border-emerald-300 dark:border-emerald-800/80'
+                      : item.status === 'wrong'
+                      ? 'border-rose-200 dark:border-rose-900/60'
+                      : 'border-amber-200 dark:border-amber-900/60'
+                  }`}
+                >
+                  {/* Top Metadata Bar */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-3">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="px-2.5 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200 text-[10px] font-black">
+                        Q{displayIdx + 1}
+                      </span>
+                      <span
+                        className={`px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase ${
+                          item.status === 'wrong'
+                            ? 'bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800'
+                            : 'bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800'
+                        }`}
+                      >
+                        {item.status === 'wrong' ? 'Wrong Attempt' : 'Skipped'}
+                      </span>
+                      {item.missCount > 1 && (
+                        <span className="px-2 py-0.5 rounded-full bg-purple-100 dark:bg-purple-950 text-purple-700 dark:text-purple-300 text-[10px] font-bold">
+                          Missed ×{item.missCount}
+                        </span>
+                      )}
+                      {item.mastered && (
+                        <span className="px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 text-[10px] font-extrabold flex items-center gap-1">
+                          <CheckCircle2 className="w-3 h-3" />
+                          <span>Mastered</span>
+                        </span>
+                      )}
+                      <span className="text-[11px] font-bold text-indigo-600 dark:text-indigo-400">
+                        {item.topic || item.subject}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[10px] text-slate-500 dark:text-slate-400 max-w-[200px] truncate" title={item.sourceExamTitle}>
+                        From: {item.sourceExamTitle}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => removeMistakeQuestion(item.id)}
+                        title="Remove question from folder"
+                        className="p-1 text-slate-400 hover:text-rose-600 transition-colors cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Question Stem + Diagrams / Tables */}
+                  <div className="space-y-3">
+                    <p className="text-sm sm:text-base font-bold text-slate-900 dark:text-white leading-relaxed whitespace-pre-line">
+                      {item.questionText}
+                    </p>
+
+                    {item.imageUrl && (
+                      <div className="p-3 rounded-2xl bg-white border border-slate-200 dark:border-slate-700 inline-block max-w-full">
+                        <img
+                          src={item.imageUrl}
+                          alt={item.imageAlt || `Diagram for Q${displayIdx + 1}`}
+                          className="max-h-64 w-auto object-contain mx-auto rounded-lg"
+                        />
+                      </div>
+                    )}
+
+                    {item.boxItems && item.boxItems.length > 0 && (
+                      <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-300 dark:border-slate-600 text-xs sm:text-sm font-semibold text-slate-800 dark:text-slate-100">
+                        {item.boxItems.join(', ')}
+                      </div>
+                    )}
+
+                    {item.matchTable && (
+                      <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-700">
+                        <table className="w-full text-xs text-left border-collapse">
+                          <thead>
+                            <tr className="bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-100">
+                              <th colSpan={2} className="px-3 py-2 font-extrabold border-b border-r border-slate-200 dark:border-slate-700">
+                                {item.matchTable.leftTitle}
+                              </th>
+                              <th colSpan={2} className="px-3 py-2 font-extrabold border-b border-slate-200 dark:border-slate-700">
+                                {item.matchTable.rightTitle}
+                              </th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-200 dark:divide-slate-700 bg-white dark:bg-slate-900">
+                            {item.matchTable.rows.map((row, rIdx) => (
+                              <tr key={rIdx}>
+                                <td className="px-3 py-1.5 font-bold text-purple-700 dark:text-purple-300 border-r border-slate-200 dark:border-slate-700 w-10">
+                                  {row.leftCode}
+                                </td>
+                                <td className="px-3 py-1.5 text-slate-800 dark:text-slate-200 border-r border-slate-200 dark:border-slate-700">
+                                  {row.leftText}
+                                </td>
+                                <td className="px-3 py-1.5 font-bold text-purple-700 dark:text-purple-300 border-r border-slate-200 dark:border-slate-700 w-10">
+                                  {row.rightCode}
+                                </td>
+                                <td className="px-3 py-1.5 text-slate-800 dark:text-slate-200">
+                                  {row.rightText}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+
+                    {item.codeSnippet && (
+                      <pre className="p-3 rounded-xl bg-slate-950 text-emerald-400 text-xs font-mono overflow-x-auto border border-slate-800">
+                        {item.codeSnippet}
+                      </pre>
+                    )}
+                  </div>
+
+                  {/* Interactive MCQ Options */}
+                  <div className="space-y-2">
+                    {item.options.map((opt, optIdx) => {
+                      const letter = String.fromCharCode(65 + optIdx);
+                      const isThisChosen = chosenIdx === optIdx;
+                      const isCorrectOpt = optIdx === item.correctOptionIndex;
+
+                      let btnCls =
+                        'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 hover:bg-purple-50 dark:hover:bg-purple-950/50 hover:border-purple-300 dark:hover:border-purple-600 text-slate-900 dark:text-slate-100';
+                      let badgeCls =
+                        'bg-white dark:bg-slate-700 border border-slate-300 dark:border-slate-500 text-slate-800 dark:text-slate-100';
+
+                      if (hasAttempted) {
+                        if (isCorrectOpt) {
+                          btnCls = 'border-emerald-500 bg-emerald-50 dark:bg-emerald-950/80 ring-2 ring-emerald-500/30 text-emerald-950 dark:text-emerald-100 font-bold';
+                          badgeCls = 'bg-emerald-600 text-white border-emerald-600';
+                        } else if (isThisChosen) {
+                          btnCls = 'border-rose-500 bg-rose-50 dark:bg-rose-950/80 ring-2 ring-rose-500/30 text-rose-950 dark:text-rose-100 font-bold';
+                          badgeCls = 'bg-rose-600 text-white border-rose-600';
+                        } else {
+                          btnCls = 'border-slate-200 dark:border-slate-800 bg-slate-50/40 dark:bg-slate-900/40 opacity-55 text-slate-600 dark:text-slate-400';
+                          badgeCls = 'bg-slate-100 dark:bg-slate-800 text-slate-500 border-slate-200 dark:border-slate-700';
+                        }
+                      }
+
+                      return (
+                        <button
+                          key={optIdx}
+                          type="button"
+                          disabled={hasAttempted}
+                          onClick={() => {
+                            setMistakeInlineAnswers((prev) => ({ ...prev, [item.id]: optIdx }));
+                            if (optIdx === item.correctOptionIndex) {
+                              markMistakeQuestionMastered(item.id, true);
+                              recordQuestionSolved(1);
+                            } else {
+                              markMistakeQuestionMastered(item.id, false);
+                            }
+                          }}
+                          className={`w-full p-3 rounded-xl border text-left transition-all flex items-start gap-2.5 text-xs sm:text-sm cursor-pointer disabled:cursor-default ${btnCls}`}
+                        >
+                          <span className={`w-6 h-6 rounded-lg flex items-center justify-center font-bold text-xs shrink-0 ${badgeCls}`}>
+                            {letter}
+                          </span>
+                          <span className="pt-0.5 leading-relaxed">{opt}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Interactive Footer Actions */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                    <div className="flex items-center gap-2">
+                      {hasAttempted && (
+                        <span className={`text-xs font-extrabold flex items-center gap-1 ${isSolvedCorrect ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                          {isSolvedCorrect ? (
+                            <>
+                              <CheckCircle2 className="w-4 h-4" />
+                              <span>Correct! Marked Mastered</span>
+                            </>
+                          ) : (
+                            <>
+                              <XCircle className="w-4 h-4" />
+                              <span>Wrong — Correct Option: {String.fromCharCode(65 + item.correctOptionIndex)}</span>
+                            </>
+                          )}
+                        </span>
+                      )}
+                      {!hasAttempted && item.lastUserSelectedIndex !== undefined && (
+                        <span className="text-[11px] font-semibold text-rose-600 dark:text-rose-400">
+                          Previous wrong choice: Option {String.fromCharCode(65 + item.lastUserSelectedIndex)}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      {item.hint && (
+                        <button
+                          type="button"
+                          onClick={() => setMistakeShowHint((prev) => ({ ...prev, [item.id]: !prev[item.id] }))}
+                          className="px-2.5 py-1 rounded-lg bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                        >
+                          <HelpCircle className="w-3 h-3" />
+                          <span>{mistakeShowHint[item.id] ? 'Hide Hint' : 'Hint'}</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setMistakeShowSolution((prev) => ({ ...prev, [item.id]: !prev[item.id] }))}
+                        className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 text-[11px] font-bold cursor-pointer"
+                      >
+                        {showSol ? 'Hide Solution' : 'Show Solution'}
+                      </button>
+                      {hasAttempted && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setMistakeInlineAnswers((prev) => {
+                              const next = { ...prev };
+                              delete next[item.id];
+                              return next;
+                            })
+                          }
+                          className="px-2.5 py-1 rounded-lg bg-purple-600 hover:bg-purple-700 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>Retry MCQ</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {mistakeShowHint[item.id] && item.hint && (
+                    <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200">
+                      💡 <strong>Hint:</strong> {item.hint}
+                    </div>
+                  )}
+
+                  {showSol && (
+                    <div className="p-3.5 rounded-xl bg-slate-900 dark:bg-slate-950 text-white space-y-1 border border-slate-800">
+                      <p className="text-[11px] font-bold text-emerald-400 uppercase tracking-wider">
+                        Correct Answer: Option {String.fromCharCode(65 + item.correctOptionIndex)}
+                      </p>
+                      <p className="text-xs text-slate-300 leading-relaxed">
+                        {item.detailedSolution || 'Review the NCERT concept for this topic.'}
+                      </p>
+                    </div>
+                  )}
+                </div>
+              );
+            };
+
+            return (
+              <div id="section-mistake-folder" className="space-y-4">
+                {/* Folder Header & Stats */}
+                <div className="p-5 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs space-y-4">
+                  <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-slate-100 dark:border-slate-800 pb-4">
+                    <div className="space-y-1">
+                      <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-[10px] font-bold">
+                        <FolderOpen className="w-3.5 h-3.5" />
+                        <span>Personal Mistake & Skipped MCQ Bank</span>
+                      </div>
+                      <h2 className="text-base sm:text-lg font-black text-slate-900 dark:text-white">
+                        Wrong & Skipped Questions Interactive Folder
+                      </h2>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        All questions you answered wrong or skipped across every test are collected here as interactive MCQs. Attempt them anytime right here or as a timed drill.
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {hasSubmittedPastTests && (
+                        <button
+                          type="button"
+                          onClick={handleImportPastTestMistakes}
+                          className="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold text-xs border border-slate-200 dark:border-slate-700 flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Database className="w-3.5 h-3.5 text-indigo-500" />
+                          <span>Import Past Test Mistakes</span>
+                        </button>
+                      )}
+                      {masteredCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={clearMasteredMistakes}
+                          className="px-3 py-2 rounded-xl bg-emerald-50 dark:bg-emerald-950/60 hover:bg-emerald-100 text-emerald-700 dark:text-emerald-300 font-bold text-xs border border-emerald-200 dark:border-emerald-800 cursor-pointer"
+                        >
+                          Clear Mastered ({masteredCount})
+                        </button>
+                      )}
+                      {filteredMistakes.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={handleLaunchMistakeDrill}
+                          className="px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-black text-xs shadow-sm flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Play className="w-3.5 h-3.5 fill-white" />
+                          <span>Attempt as Timed Test ({filteredMistakes.length} Qs)</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {mistakeImportNotice && (
+                    <div className="p-3 rounded-xl bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-800 text-xs font-semibold text-indigo-900 dark:text-indigo-200 flex items-center justify-between gap-2">
+                      <span>{mistakeImportNotice}</span>
+                      <button
+                        type="button"
+                        onClick={() => setMistakeImportNotice(null)}
+                        className="text-[11px] font-bold hover:underline cursor-pointer"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Summary Stats + Filters */}
+                  <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {(
+                        [
+                          { id: 'all', label: `All (${mistakeQuestions.length})` },
+                          { id: 'wrong', label: `Wrong (${wrongCount})` },
+                          { id: 'skipped', label: `Skipped (${skippedCount})` },
+                          { id: 'needs-review', label: `Needs Revision (${needsReviewCount})` },
+                          { id: 'mastered', label: `Mastered (${masteredCount})` },
+                        ] as const
+                      ).map((tab) => (
+                        <button
+                          key={tab.id}
+                          type="button"
+                          onClick={() => {
+                            setMistakeFilter(tab.id);
+                            setMistakePlayerIndex(0);
+                          }}
+                          className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                            mistakeFilter === tab.id
+                              ? 'bg-slate-900 dark:bg-purple-600 text-white shadow-2xs'
+                              : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                          }`}
+                        >
+                          {tab.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <select
+                        value={mistakeSubjectFilter}
+                        onChange={(e) => {
+                          setMistakeSubjectFilter(e.target.value);
+                          setMistakePlayerIndex(0);
+                        }}
+                        className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-bold text-slate-800 dark:text-slate-100 outline-none"
+                      >
+                        <option value="All Subjects">All Subjects</option>
+                        <option value="Botany">Botany</option>
+                        <option value="Zoology">Zoology</option>
+                        <option value="Physics">Physics</option>
+                        <option value="Chemistry">Chemistry</option>
+                      </select>
+
+                      {filteredMistakes.length > 0 && (
+                        <div className="flex items-center p-1 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                          <button
+                            type="button"
+                            onClick={() => setMistakePlayerMode('cards')}
+                            className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer ${
+                              mistakePlayerMode === 'cards'
+                                ? 'bg-white dark:bg-slate-900 text-purple-700 dark:text-purple-300 shadow-2xs'
+                                : 'text-slate-600 dark:text-slate-400'
+                            }`}
+                          >
+                            All List
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMistakePlayerMode('player');
+                              setMistakePlayerIndex(0);
+                            }}
+                            className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer ${
+                              mistakePlayerMode === 'player'
+                                ? 'bg-white dark:bg-slate-900 text-purple-700 dark:text-purple-300 shadow-2xs'
+                                : 'text-slate-600 dark:text-slate-400'
+                            }`}
+                          >
+                            1-by-1 MCQ Player
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Folder Content */}
+                {filteredMistakes.length === 0 ? (
+                  <div className="p-8 rounded-3xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-700 text-center space-y-3">
+                    <FolderOpen className="w-10 h-10 text-slate-400 mx-auto" />
+                    <h3 className="text-sm font-black text-slate-700 dark:text-slate-200">
+                      {mistakeQuestions.length === 0
+                        ? 'No Wrong or Skipped Questions Saved Yet'
+                        : 'No Questions Match This Filter'}
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+                      {mistakeQuestions.length === 0
+                        ? 'Whenever you submit a test paper or practice set, every wrong or skipped question will automatically appear here as an interactive MCQ.'
+                        : 'Try switching the status filter or subject dropdown above.'}
+                    </p>
+                    {mistakeQuestions.length === 0 && hasSubmittedPastTests && (
+                      <button
+                        type="button"
+                        onClick={handleImportPastTestMistakes}
+                        className="px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs cursor-pointer"
+                      >
+                        Import Mistakes from Completed Tests
+                      </button>
+                    )}
+                  </div>
+                ) : mistakePlayerMode === 'player' ? (
+                  <div className="space-y-4">
+                    <div className="flex items-center justify-between gap-2 px-4 py-2.5 rounded-2xl bg-slate-900 text-white text-xs font-bold">
+                      <span>
+                        Interactive Practice • Question {safePlayerIdx + 1} of {filteredMistakes.length}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={safePlayerIdx === 0}
+                          onClick={() => setMistakePlayerIndex((i) => Math.max(0, i - 1))}
+                          className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 flex items-center gap-1 cursor-pointer"
+                        >
+                          <ChevronLeft className="w-3.5 h-3.5" />
+                          <span>Prev</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={safePlayerIdx >= filteredMistakes.length - 1}
+                          onClick={() => setMistakePlayerIndex((i) => Math.min(filteredMistakes.length - 1, i + 1))}
+                          className="px-2.5 py-1 rounded-lg bg-purple-600 hover:bg-purple-500 disabled:opacity-40 flex items-center gap-1 cursor-pointer"
+                        >
+                          <span>Next</span>
+                          <ChevronRight className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {renderInteractiveMistakeCard(filteredMistakes[safePlayerIdx], safePlayerIdx)}
+
+                    <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2">
+                      <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                        Jump to Question
+                      </p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {filteredMistakes.map((m, idx) => {
+                          const attempted = mistakeInlineAnswers[m.id];
+                          const isCur = idx === safePlayerIdx;
+                          let cls = 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300';
+                          if (isCur) {
+                            cls = 'bg-purple-600 text-white ring-2 ring-purple-400';
+                          } else if (attempted !== undefined) {
+                            cls =
+                              attempted === m.correctOptionIndex
+                                ? 'bg-emerald-500 text-white'
+                                : 'bg-rose-500 text-white';
+                          } else if (m.mastered) {
+                            cls = 'bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300';
+                          }
+                          return (
+                            <button
+                              key={m.id}
+                              type="button"
+                              onClick={() => setMistakePlayerIndex(idx)}
+                              className={`w-8 h-8 rounded-lg text-xs font-bold cursor-pointer ${cls}`}
+                            >
+                              {idx + 1}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 gap-4">
+                    {filteredMistakes.map((item, idx) => renderInteractiveMistakeCard(item, idx))}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
         </div>
       ) : (
 
@@ -1268,7 +1980,7 @@ export const ExamMakerView: React.FC = () => {
                   {activeExam.questions.length >= 180 ? (
                     <>
                       <button
-                        onClick={() => setCurrentQIndex(0)}
+                        onClick={() => goToQuestion(0)}
                         className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
                           currentQIndex >= 0 && currentQIndex < 45
                             ? 'bg-purple-600 text-white shadow-2xs font-extrabold'
@@ -1279,7 +1991,7 @@ export const ExamMakerView: React.FC = () => {
                       </button>
 
                       <button
-                        onClick={() => setCurrentQIndex(45)}
+                        onClick={() => goToQuestion(45)}
                         className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
                           currentQIndex >= 45 && currentQIndex < 90
                             ? 'bg-purple-600 text-white shadow-2xs font-extrabold'
@@ -1290,7 +2002,7 @@ export const ExamMakerView: React.FC = () => {
                       </button>
 
                       <button
-                        onClick={() => setCurrentQIndex(90)}
+                        onClick={() => goToQuestion(90)}
                         className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
                           currentQIndex >= 90 && currentQIndex < 135
                             ? 'bg-purple-600 text-white shadow-2xs font-extrabold'
@@ -1301,7 +2013,7 @@ export const ExamMakerView: React.FC = () => {
                       </button>
 
                       <button
-                        onClick={() => setCurrentQIndex(135)}
+                        onClick={() => goToQuestion(135)}
                         className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
                           currentQIndex >= 135 && currentQIndex < 180
                             ? 'bg-purple-600 text-white shadow-2xs font-extrabold'
@@ -1453,10 +2165,13 @@ export const ExamMakerView: React.FC = () => {
                           onClick={() => {
                             if (selectedOpt !== undefined || isExamSubmitted) return;
                             setUserAnswers(prev => ({ ...prev, [currentQ.id]: optIdx }));
-                            if (optIdx === currentQ.correctOptionIndex) {
-                              if (activeExam && currentQIndex < activeExam.questions.length - 1) {
-                                setTimeout(() => setCurrentQIndex(prev => prev + 1), 550);
-                              }
+                            if (activeExam && currentQIndex < activeExam.questions.length - 1) {
+                              clearAutoAdvanceTimer();
+                              const targetNextIndex = currentQIndex + 1;
+                              autoAdvanceTimerRef.current = window.setTimeout(() => {
+                                setCurrentQIndex(targetNextIndex);
+                                autoAdvanceTimerRef.current = null;
+                              }, 450);
                             }
                           }}
                           className={`w-full p-4 rounded-2xl border text-left transition-all flex items-start gap-3 text-xs sm:text-sm ${btnStyle}`}
@@ -1484,7 +2199,7 @@ export const ExamMakerView: React.FC = () => {
                   <div className="flex items-center justify-between border-t border-slate-100 dark:border-slate-800 pt-6">
                     <button
                       disabled={currentQIndex === 0}
-                      onClick={() => setCurrentQIndex(prev => prev - 1)}
+                      onClick={() => goToQuestion(Math.max(0, currentQIndex - 1))}
                       className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 transition-colors flex items-center gap-1.5 cursor-pointer"
                     >
                       <ChevronLeft className="w-4 h-4" />
@@ -1493,7 +2208,7 @@ export const ExamMakerView: React.FC = () => {
 
                     {currentQIndex < activeExam.questions.length - 1 ? (
                       <button
-                        onClick={() => setCurrentQIndex(prev => prev + 1)}
+                        onClick={() => goToQuestion(Math.min(activeExam.questions.length - 1, currentQIndex + 1))}
                         className="px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 dark:bg-purple-600 dark:hover:bg-purple-500 text-white text-xs font-bold transition-colors flex items-center gap-1.5 cursor-pointer"
                       >
                         <span>Next Question</span>
@@ -1792,6 +2507,17 @@ export const ExamMakerView: React.FC = () => {
                   <RotateCcw className="w-3.5 h-3.5" />
                   <span>Attempt Again</span>
                 </button>
+
+                <button
+                  onClick={() => {
+                    handleExitActiveExam();
+                    setMakerTab('mistake-folder');
+                  }}
+                  className="w-full py-2.5 rounded-xl bg-rose-500/80 hover:bg-rose-500 text-white font-bold text-xs transition-all flex items-center justify-center gap-2 border border-rose-400/40 cursor-pointer"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" />
+                  <span>Open Wrong & Skipped Folder ({mistakeQuestions.length})</span>
+                </button>
               </div>
             )}
 
@@ -1829,7 +2555,7 @@ export const ExamMakerView: React.FC = () => {
                   return (
                     <button
                       key={q.id || `q-${idx}`}
-                      onClick={() => setCurrentQIndex(idx)}
+                      onClick={() => goToQuestion(idx)}
                       className={`h-9 rounded-xl font-bold text-xs transition-all cursor-pointer ${btnStyle}`}
                     >
                       Q{idx + 1}

@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
-import { UserProfile, UserRole, MCQPracticeSet, StudyScheduleData, StudentRecord, CohortAnalytics, UploadedPdfRecord, MockExamPaper, ExamQuestion } from '../types';
+import { UserProfile, UserRole, MCQPracticeSet, StudyScheduleData, StudentRecord, CohortAnalytics, UploadedPdfRecord, MockExamPaper, ExamQuestion, MistakeQuestionItem } from '../types';
 import { INITIAL_STUDENT_USER, MOCK_PRACTICE_SETS, INITIAL_SCHEDULE, MOCK_STUDENTS_LIST, MOCK_COHORT_ANALYTICS, INITIAL_DEFAULT_PDFS } from '../mockData';
 import { NBT_TEST_01_CELL_PAPER } from '../data/nbtTest01Cell';
 import { NBT_TEST_02_CELL_CYCLE_PAPER } from '../data/nbtTest02CellCycle';
@@ -23,7 +23,11 @@ import {
   deleteCustomExamPaperFromFirestore,
   recordGlobalDeletedExamPaper,
   removeGlobalDeletedExamPaperKeys,
-  subscribeToDeletedExamPapers
+  subscribeToDeletedExamPapers,
+  buildMistakeQuestionId,
+  saveMistakeQuestionsBatchToFirestore,
+  subscribeToUserMistakeQuestions,
+  deleteMistakeQuestionFromFirestore
 } from '../lib/firestore';
 import { wakeLockManager } from '../lib/wakeLock';
 
@@ -52,6 +56,16 @@ interface AuthContextType {
   cohortAnalytics: CohortAnalytics;
   activeView: string;
   setActiveView: (view: string) => void;
+  examMakerTab: 'pdf-extract' | 'random-test' | 'pre-made' | 'my-library' | 'mistake-folder';
+  setExamMakerTab: (tab: 'pdf-extract' | 'random-test' | 'pre-made' | 'my-library' | 'mistake-folder') => void;
+  openMistakeFolder: () => void;
+  mistakeQuestions: MistakeQuestionItem[];
+  saveMistakeQuestions: (
+    items: Array<Omit<MistakeQuestionItem, 'id' | 'userId' | 'missCount' | 'lastMissedAt'>>
+  ) => Promise<void>;
+  markMistakeQuestionMastered: (mistakeId: string, mastered: boolean) => Promise<void>;
+  removeMistakeQuestion: (mistakeId: string) => Promise<void>;
+  clearMasteredMistakes: () => Promise<void>;
   selectedPracticeSet: MCQPracticeSet | null;
   setSelectedPracticeSet: (set: MCQPracticeSet | null) => void;
   recordQuestionSolved: (count?: number) => void;
@@ -248,6 +262,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   });
 
   const [activeView, setActiveView] = useState<string>('dashboard');
+  const [examMakerTab, setExamMakerTab] = useState<'pdf-extract' | 'random-test' | 'pre-made' | 'my-library' | 'mistake-folder'>('pdf-extract');
+  const [mistakeQuestions, setMistakeQuestions] = useState<MistakeQuestionItem[]>([]);
   const [selectedPracticeSet, setSelectedPracticeSet] = useState<MCQPracticeSet | null>(null);
   const [streakBanner, setStreakBanner] = useState<string | null>(null);
   const [isAuthReady, setIsAuthReady] = useState<boolean>(() => !isFirebaseConfigured);
@@ -578,6 +594,52 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return () => unsubscribe();
   }, [isAuthReady, currentUser?.id, currentUser?.role]);
 
+  // Sync user-isolated Wrong & Skipped Questions folder from localStorage & Firestore
+  useEffect(() => {
+    if (!currentUser) {
+      setMistakeQuestions([]);
+      return;
+    }
+
+    const storageKey = `neet_mistake_questions_${currentUser.id}`;
+    try {
+      const saved = localStorage.getItem(storageKey);
+      if (saved) {
+        const parsed: MistakeQuestionItem[] = JSON.parse(saved);
+        if (Array.isArray(parsed)) {
+          setMistakeQuestions(parsed);
+        }
+      } else {
+        setMistakeQuestions([]);
+      }
+    } catch {
+      setMistakeQuestions([]);
+    }
+
+    if (!isAuthReady) return;
+
+    const unsubscribe = subscribeToUserMistakeQuestions(currentUser.id, (remoteItems) => {
+      setMistakeQuestions((prev) => {
+        const mergedMap = new Map<string, MistakeQuestionItem>();
+        prev.forEach((item) => {
+          if (item.id) mergedMap.set(item.id, item);
+        });
+        remoteItems.forEach((item) => {
+          if (item.id) mergedMap.set(item.id, item);
+        });
+        const merged = Array.from(mergedMap.values()).sort(
+          (a, b) => new Date(b.lastMissedAt).getTime() - new Date(a.lastMissedAt).getTime()
+        );
+        try {
+          localStorage.setItem(storageKey, JSON.stringify(merged));
+        } catch (e) {}
+        return merged;
+      });
+    });
+
+    return () => unsubscribe();
+  }, [isAuthReady, currentUser?.id]);
+
   useEffect(() => {
     localStorage.setItem('neet_schedule', JSON.stringify(schedule));
   }, [schedule]);
@@ -811,6 +873,105 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       ...prev,
       pdfUploadsCount: Math.max(0, prev.pdfUploadsCount - 1),
     }));
+  };
+
+  const openMistakeFolder = () => {
+    setExamMakerTab('mistake-folder');
+    setActiveView('exam');
+  };
+
+  const saveMistakeQuestions = async (
+    items: Array<Omit<MistakeQuestionItem, 'id' | 'userId' | 'missCount' | 'lastMissedAt'>>
+  ) => {
+    if (!currentUser || items.length === 0) return;
+
+    const nowIso = new Date().toISOString();
+    const storageKey = `neet_mistake_questions_${currentUser.id}`;
+    const upsertedItems: MistakeQuestionItem[] = [];
+
+    setMistakeQuestions((prev) => {
+      const map = new Map<string, MistakeQuestionItem>();
+      prev.forEach((p) => map.set(p.id, p));
+
+      items.forEach((raw) => {
+        const id = buildMistakeQuestionId(raw.questionText, raw.correctOptionIndex);
+        const existing = map.get(id);
+        const nextItem: MistakeQuestionItem = {
+          ...raw,
+          id,
+          userId: currentUser.id,
+          missCount: existing ? Math.min(1000, (existing.missCount || 1) + 1) : 1,
+          mastered: false,
+          lastMissedAt: nowIso,
+        };
+        map.set(id, nextItem);
+        upsertedItems.push(nextItem);
+      });
+
+      const updated = Array.from(map.values()).sort(
+        (a, b) => new Date(b.lastMissedAt).getTime() - new Date(a.lastMissedAt).getTime()
+      );
+      try {
+        localStorage.setItem(storageKey, JSON.stringify(updated));
+      } catch (e) {}
+      return updated;
+    });
+
+    if (upsertedItems.length > 0) {
+      await saveMistakeQuestionsBatchToFirestore(currentUser.id, upsertedItems);
+    }
+  };
+
+  const markMistakeQuestionMastered = async (mistakeId: string, mastered: boolean) => {
+    if (!currentUser) return;
+    const storageKey = `neet_mistake_questions_${currentUser.id}`;
+    let updatedTarget: MistakeQuestionItem | null = null;
+
+    setMistakeQuestions((prev) => {
+      const updated = prev.map((item) => {
+        if (item.id === mistakeId) {
+          updatedTarget = { ...item, mastered };
+          return updatedTarget;
+        }
+        return item;
+      });
+      try {
+        localStorage.setItem(storageKey, JSON.stringify(updated));
+      } catch (e) {}
+      return updated;
+    });
+
+    if (updatedTarget) {
+      await saveMistakeQuestionsBatchToFirestore(currentUser.id, [updatedTarget]);
+    }
+  };
+
+  const removeMistakeQuestion = async (mistakeId: string) => {
+    if (!currentUser) return;
+    const storageKey = `neet_mistake_questions_${currentUser.id}`;
+    setMistakeQuestions((prev) => {
+      const updated = prev.filter((item) => item.id !== mistakeId);
+      try {
+        localStorage.setItem(storageKey, JSON.stringify(updated));
+      } catch (e) {}
+      return updated;
+    });
+    await deleteMistakeQuestionFromFirestore(currentUser.id, mistakeId);
+  };
+
+  const clearMasteredMistakes = async () => {
+    if (!currentUser) return;
+    const toRemove = mistakeQuestions.filter((m) => m.mastered);
+    if (toRemove.length === 0) return;
+    const storageKey = `neet_mistake_questions_${currentUser.id}`;
+    setMistakeQuestions((prev) => {
+      const updated = prev.filter((item) => !item.mastered);
+      try {
+        localStorage.setItem(storageKey, JSON.stringify(updated));
+      } catch (e) {}
+      return updated;
+    });
+    await Promise.all(toRemove.map((m) => deleteMistakeQuestionFromFirestore(currentUser.id, m.id)));
   };
 
   const addCustomExamPaper = async (paper: MockExamPaper) => {
@@ -1080,6 +1241,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         cohortAnalytics,
         activeView,
         setActiveView,
+        examMakerTab,
+        setExamMakerTab,
+        openMistakeFolder,
+        mistakeQuestions,
+        saveMistakeQuestions,
+        markMistakeQuestionMastered,
+        removeMistakeQuestion,
+        clearMasteredMistakes,
         selectedPracticeSet,
         setSelectedPracticeSet,
         recordQuestionSolved,

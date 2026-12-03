@@ -125,6 +125,36 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "deletedKeys", "updatedByUid", "updatedAt"]
+    },
+    "MistakeQuestion": {
+      "title": "Mistake & Skipped Question",
+      "description": "Wrong or skipped MCQ saved to a user's personal interactive revision folder",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "questionText": { "type": "string", "maxLength": 5000 },
+        "options": { "type": "array" },
+        "correctOptionIndex": { "type": "number" },
+        "detailedSolution": { "type": "string", "maxLength": 10000 },
+        "hint": { "type": "string", "maxLength": 2000 },
+        "topic": { "type": "string", "maxLength": 200 },
+        "subject": { "type": "string", "maxLength": 120 },
+        "sourceExamTitle": { "type": "string", "maxLength": 300 },
+        "sourceType": { "type": "string", "enum": ["exam", "practice"], "maxLength": 20 },
+        "status": { "type": "string", "enum": ["wrong", "skipped"], "maxLength": 20 },
+        "lastUserSelectedIndex": { "type": "number" },
+        "imageUrl": { "type": "string", "maxLength": 1000 },
+        "imageAlt": { "type": "string", "maxLength": 300 },
+        "matchTable": { "type": "object" },
+        "boxItems": { "type": "array" },
+        "codeSnippet": { "type": "string", "maxLength": 10000 },
+        "missCount": { "type": "number" },
+        "mastered": { "type": "boolean" },
+        "lastMissedAt": { "type": "string", "maxLength": 100 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "questionText", "options", "correctOptionIndex", "status", "missCount", "updatedAt"]
     }
   },
   "firestore": {
@@ -139,6 +169,10 @@
     "/users/{userId}/customExams/{examId}": {
       "schema": { "$ref": "#/entities/CustomExamPaper" },
       "description": "User custom exams subcollection"
+    },
+    "/users/{userId}/mistakeQuestions/{mistakeId}": {
+      "schema": { "$ref": "#/entities/MistakeQuestion" },
+      "description": "User wrong and skipped MCQ folder subcollection"
     },
     "/students/{studentId}": {
       "schema": { "$ref": "#/entities/Student" },

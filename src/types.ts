@@ -121,6 +121,34 @@ export interface MockExamPaper {
   isUserUploaded?: boolean;
 }
 
+export interface MistakeQuestionItem {
+  id: string;
+  userId: string;
+  questionText: string;
+  options: string[];
+  correctOptionIndex: number;
+  detailedSolution: string;
+  hint?: string;
+  topic: string;
+  subject: string;
+  sourceExamTitle: string;
+  sourceType: 'exam' | 'practice';
+  status: 'wrong' | 'skipped';
+  lastUserSelectedIndex?: number;
+  imageUrl?: string;
+  imageAlt?: string;
+  matchTable?: {
+    leftTitle: string;
+    rightTitle: string;
+    rows: { leftCode: string; leftText: string; rightCode: string; rightText: string }[];
+  };
+  boxItems?: string[];
+  codeSnippet?: string;
+  missCount: number;
+  mastered?: boolean;
+  lastMissedAt: string;
+}
+
 export interface AIRecommendation {
   id: string;
   title: string;
